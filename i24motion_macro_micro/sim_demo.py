@@ -24,10 +24,13 @@ from simulation import Simulation, RolloutRenderer, GroundTruthStore, I24WestAnd
 from fd_params import canonical_params
 from i24_trajectory_replayer import I24TrajectoryReplayer
 from i24_sumo_coupler import I24SumoCoupler
+from i24_sumo_coupler_full import I24SumoCouplerFull
 from i24_micro_bridge import I24MicroSimBridge
+from i24_micro_bridge_full import I24MicroSimBridgeFull
 from dash import Dash, dcc, html, Input, Output, State, callback
 import plotly.graph_objects as go
 import json
+import math
 import os
 
 
@@ -401,7 +404,7 @@ def run_demo_sumo():
         micro_coupler=coupler,
         bridge_callback_name="bridge_step"
     )
-    bridge_time_step = 600.0 #1200.0 #360.0 #1080.0
+    bridge_time_step = 6000.0 #1200.0 #360.0 #1080.0
     bridge_time_window = 90.0
     current_bridge_iteration = 1
     def update_bridge_callback(current_time, resolution):
@@ -453,6 +456,109 @@ def run_demo_sumo():
         sim.step()
         print(i)
     run_app(sim, rotation_deg=82.8192)
+
+def run_demo_sumo_full():
+    """run_demo_sumo on the full-corridor map (sumo/full) and dataset (simulation_dataset_full).
+
+    Same macro step, coupler settings and 600 s bridge restarts. The bubble rides
+    westbound road "2" from s=2600 to s=6300, through the Hickory Hollow and Bell
+    Rd interchanges: lane -5 is masked where it exists, ramps meet the bubble
+    through ports, and SUMO vehicles take the off-ramps with each ramp's
+    exit_probability (I24MicroSimBridgeFull, I24SumoCouplerFull). Exits need the
+    dataset's network.json to carry exit_probability (simulation_dataset_full.py
+    stage `exit_probability`); without it nobody exits in SUMO and the macro
+    diverges split equally, as before.
+    """
+    time_step = 2.0
+    with open("config_full/2022-11-30.json", "r") as f:
+        config = json.load(f)
+    dataset = config["storage_locations"]["simulation_dataset"]
+    start_time = config["time_origin"] + 3600.0
+    hero_road = "2"
+    initial_middle_s = 2600.0
+    max_middle_s = 6300.0
+    lanes = [-1, -2, -3, -4, -5]
+    # Before the bubble could cross junctions: a 4-lane stretch clear of ramps.
+    # max_middle_s = 3300.0
+    # lanes = [-1, -2, -3, -4]
+
+    sim = Simulation.from_json(
+        json_path=os.path.join(dataset, "network.json"),
+        time_resolution=time_step,
+        origin_time=start_time,
+        min_cell_length=100.0,  # the full network's cells are ~50 m (100 m on the 1-mile map)
+    )
+
+    gt = GroundTruthStore.from_parquet(os.path.join(dataset, "micro.parquet"), os.path.join(dataset, "macro.parquet"))
+    sim.initialize_from_ground_truth(gt, time_value=start_time)
+    params = canonical_params()  # fd_params.py: the same FD the network.json cells carry
+    triangular_fd = TriangularFD(v_f=params['v_f'], w=params['w'], rho_j=params['rho_j'])
+
+    def make_coupler(desired_time):
+        return I24SumoCouplerFull(
+            gt,
+            dt=time_step,  # the micro clock advances by dt per macro step, so it must be the sim step (0.1 s), not the data step (1 s)
+            fd=triangular_fd,
+            lanes=lanes,
+            mapping=config,
+            hero_road=hero_road,
+            desired_time=desired_time,
+            desired_s=initial_middle_s,
+            visible_window=150.0,
+            ghost_window=0.0,
+            step_length=0.1,
+            seed=42,
+            gui=False,
+            verbose=True,
+            net_file=config["network"]["sumo_net"],
+            network_meta_path=os.path.join(dataset, "network_meta.json"),
+        )
+
+    def make_bridge(coupler):
+        # Masks every lane present in the window (lane -5 included) and opens a
+        # port for each ramp junction near it; see i24_micro_bridge_full.py.
+        return I24MicroSimBridgeFull(
+            sim=sim,
+            road_id=hero_road,
+            initial_middle_s=initial_middle_s,
+            margin_s=150.0,
+            max_middle_s=max_middle_s,
+            micro_coupler=coupler,
+            bridge_callback_name="bridge_step"
+        )
+        # Before: lanes -1..-4 only, valid on ramp-free stretches.
+        # return I24MicroSimBridge(
+        #     sim=sim,
+        #     road_id=hero_road,
+        #     lanes=[-1, -2, -3, -4],
+        #     initial_middle_s=initial_middle_s,
+        #     margin_s=150.0,
+        #     max_middle_s=max_middle_s,
+        #     micro_coupler=coupler,
+        #     bridge_callback_name="bridge_step"
+        # )
+
+    bridge = make_bridge(make_coupler(start_time))
+    bridge_time_step = 600.0
+    current_bridge_iteration = 1
+    def update_bridge_callback(current_time, resolution):
+        nonlocal bridge
+        nonlocal current_bridge_iteration
+        if ((current_time - sim.origin_time) >= (bridge_time_step * (current_bridge_iteration))):
+            if (bridge.running):
+                bridge.destroy()
+            current_bridge_iteration += 1
+            bridge = make_bridge(make_coupler(sim.current_time))
+            print("Bridge reset!")
+    sim.register_poststep_callback(update_bridge_callback, "bridge_restart")
+    for i in range(1800):
+        sim.step()
+        print(i)
+
+    # Lay the westbound mainline along the x axis, as rotation_deg=82.8192 does for the 1-mile map.
+    polyline = sim.network.roads[hero_road].left_polyline
+    heading_deg = math.degrees(math.atan2(polyline[-1][1] - polyline[0][1], polyline[-1][0] - polyline[0][0]))
+    run_app(sim, rotation_deg=180.0 - heading_deg)
 
 def run_demo_metanet():
     import sim_calibration_metanet
@@ -539,5 +645,115 @@ def run_demo_metanet():
         sim.step()
     run_app(sim, rotation_deg=82.8192)
 
+
+def run_demo_metanet_full():
+    """Pure network METANET on the full corridor, as calibrated.
+
+    The dataset's segment network (simulation_dataset_full/<day>/
+    network_metanet_segments.json: ~200 m mainline segments with lanes merged and
+    a fractional lane count, one cell per ramp) at its 5 s step, set up exactly as
+    sim_calibration_metanet_network_full.py calibrates it
+    (metanet_segments_full.build_simulation): boundary segments held at the data,
+    on-ramps fed by their counted flow, off-ramps split by their measured exit
+    share. Parameters come straight from that script's result files (one per
+    mainline road; a road without one is left out), not from a promotion; with
+    RESULT_FILES empty, from a promoted metanet_params_full.json applied by the
+    network_metanet_segments stage. Runs the 8-9 AM hour.
+
+    Needs the dataset stages network_metanet_segments and macro_metanet_segments.
+    """
+    import metanet_params_full
+    import metanet_segments_full
+
+    day = "2022-11-30"
+    # The 15-minute westbound calibration (2026-11-25) -- swap in the joint run's
+    # results when they exist.
+    result_files = [
+        "run_data/calibration_metanet_network_full_forward_4h_100m_noise15_warmup/checkpoints/road1/latest.json",
+        "run_data/calibration_metanet_network_full_forward_4h_100m_noise15_warmup/checkpoints/road2/latest.json"]
+    with open(f"config_full/{day}.json", "r") as f:
+        config = json.load(f)
+    table = metanet_params_full.table_from_results(result_files) if result_files else None
+    # Process noise on the mainline speed equation (km/h accumulated over one minute
+    # by a 100 m cell; 0 = deterministic) and its seed.
+    speed_noise_kmh, noise_seed = 15.0, 42
+    # sim, steps = metanet_segments_full.build_simulation(config, table=table, offset_s=0.0, hours=4.0)
+    sim, steps = metanet_segments_full.build_simulation(config, table=table, offset_s=0.0, hours=4.0,
+                                                        speed_noise_kmh=speed_noise_kmh, noise_seed=noise_seed)
+    for warning in sim.macro_model.stability_report(sim)[:5]:
+        print("stability:", warning)
+    for i in range(steps):
+        sim.step()
+        if i % 100 == 0:
+            print(i)
+
+    polyline = sim.network.roads["2"].left_polyline
+    heading_deg = math.degrees(math.atan2(polyline[-1][1] - polyline[0][1], polyline[-1][0] - polyline[0][0]))
+    run_app(sim, rotation_deg=180.0 - heading_deg)
+
+
+def run_demo_metanet_full_100m():
+    """Pure METANET on the full corridor with the arXiv:2605.23042-style calibration.
+
+    The lane-collapsed full-corridor network (simulation_dataset_full/<day>/
+    network_metanet.json, 100 m cells, lambda per cell) at a 2 s step, run over the
+    calibration window (8-9 AM, config time_origin + 7200 s). Parameters come
+    straight from sim_calibration_metanet_full.py results for the same day, one per
+    mainline road (no promotion to metanet_params_full.json, no dataset rebuild):
+    each cell takes its 400 m segment's values, ramps their mainline's median.
+    Boundaries are METANET's (sim_calibration_metanet.install_boundary_conditions):
+    upstream demand + speed at every inlet -- the mainline ends and the on-ramps,
+    which carry the measured ramp data rather than the calibration's estimated
+    ramp flows -- and the measured density held at every outlet. The calibration
+    grid was 400 m / 10 s, so this is a different discretisation of the same model.
+    """
+    import sim_calibration_metanet
+    import metanet_params_full
+
+    day = "2022-11-30"
+    time_step = 2.0
+    results_dir = "run_data/calibration_metanet_full"
+    result_files = [os.path.join(results_dir, f"{day}_road{rid}_SV_TV.json") for rid in ("1", "2")]
+    with open(f"config_full/{day}.json", "r") as f:
+        config = json.load(f)
+    dataset = config["storage_locations"]["simulation_dataset"]
+    start_time = config["time_origin"] + 7200.0
+
+    from simulation import Network
+    network = Network.from_json(os.path.join(dataset, "network_metanet.json"))
+    with open(os.path.join(dataset, "network_metanet_meta.json")) as f:
+        lanes_per_cell = json.load(f)["lanes_per_cell"]
+    ramp_mainline = {rid: r["mainline_road"] for rid, r in config["road_data"].items() if "mainline_road" in r}
+    table = metanet_params_full.table_from_results(result_files)
+    per_cell = metanet_params_full.per_cell_params_from_table(network, table, lanes_per_cell, ramp_mainline)
+    model = METANETModel(params=next(iter(per_cell.values())), per_cell_params=per_cell)
+    sim = Simulation(network=network, time_resolution=time_step, origin_time=start_time, macro_model=model)
+    sim.record_rollout = True
+    for warning in model.stability_report(sim)[:5]:
+        print("stability:", warning)
+
+    gt = GroundTruthStore.from_parquet(None, os.path.join(dataset, "macro_metanet.parquet"))
+    sim.initialize_from_ground_truth(gt, time_value=start_time, drives_boundaries=False)
+    # Seed the speed state from the data too, not from V[rho].
+    series = sim_calibration_metanet.MacroSeries(gt)
+    v0 = series.velocity[series.nearest(start_time)]
+    for road_id, road in network.roads.items():
+        for cell in road.cells.values():
+            if (road_id, cell.cell_id) in v0:
+                cell.velocity = float(v0[(road_id, cell.cell_id)])
+    sim_calibration_metanet.install_boundary_conditions(sim, model, gt)
+
+    for i in range(1800):  # the calibration hour
+        sim.step()
+        if i % 100 == 0:
+            print(i)
+
+    polyline = sim.network.roads["2"].left_polyline
+    heading_deg = math.degrees(math.atan2(polyline[-1][1] - polyline[0][1], polyline[-1][0] - polyline[0][0]))
+    run_app(sim, rotation_deg=180.0 - heading_deg)
+
+
 if __name__ == "__main__":
-    run_demo_sumo()
+    run_demo_metanet_full()
+    # run_demo_sumo_full()
+    #run_demo_sumo()

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, is_dataclass, replace
-from typing import Dict, List, Tuple, Optional, Any, Set
+from typing import Dict, List, Tuple, Optional, Any, Set, Sequence
 import copy
 import json
 import math
@@ -42,15 +42,21 @@ class Cell:
     outflow_connections: List[Connection] = field(default_factory=list)
     fd: Optional[FundamentalDiagram] = None
     lane_change_model: Optional[LaneChangeModel] = None
+    # Off-ramp cells only: the fraction of mainline vehicles (all lanes) passing
+    # this ramp's gore that take the ramp. Drives the diverge split in
+    # Simulation._compute_active_edge_flows and the exit target of
+    # MandatoryLaneChange. None everywhere else, and on networks that predate it
+    # (the diverge then splits demand equally, as before).
+    exit_probability: Optional[float] = None
 
     @property
     def length(self) -> float:
         return float(self.end_s - self.start_s)
-    
+
     @property
     def density(self) -> float:
         return float(self.mass / self.length)
-    
+
     @property
     def density_viz(self) -> float:
         return float((self.mass + self.mask_mass) / self.length)
@@ -165,6 +171,7 @@ class Network:
                     outflow_connections=cell.outflow_connections,
                     fd=cell.fd,
                     lane_change_model=cell.lane_change_model,
+                    exit_probability=cell.exit_probability,
                 )
                 for cell_id, cell in road.cells.items()
             }
@@ -211,6 +218,10 @@ class Network:
             return None
         if isinstance(lcm, NoLaneChange):
             return {"type": "no_lane_change"}
+        # Before SpeedIncentiveLaneChange: MandatoryLaneChange subclasses it.
+        if isinstance(lcm, MandatoryLaneChange):
+            return {"type": "mandatory", "lambda_lc": lcm.lambda_lc, "lane_end_s": lcm.lane_end_s,
+                    "lane_end": lcm.lane_end, "exit_road": lcm.exit_road, "min_distance_m": lcm.min_distance_m}
         if isinstance(lcm, SpeedIncentiveLaneChange):
             return {"type": "speed_incentive", "lambda_lc": lcm.lambda_lc}
         raise ValueError(f"Unknown LaneChangeModel type: {type(lcm)}")
@@ -224,7 +235,28 @@ class Network:
             return NoLaneChange()
         if t == "speed_incentive":
             return SpeedIncentiveLaneChange(lambda_lc=data["lambda_lc"])
+        if t == "mandatory":
+            return MandatoryLaneChange(lambda_lc=data["lambda_lc"], lane_end_s=float(data["lane_end_s"]),
+                                       lane_end=str(data["lane_end"]), exit_road=data.get("exit_road"),
+                                       min_distance_m=float(data.get("min_distance_m", 50.0)))
         raise ValueError(f"Unknown LaneChangeModel type in JSON: {t}")
+
+    def resolve_exit_probabilities(self) -> None:
+        """Copy each off-ramp's exit_probability into the MandatoryLaneChange
+        models of the auxiliary lane cells that end in it, so a change to the
+        ramp's value (the one place it is stored) reaches both the diverge split
+        and the lane-change target."""
+        ramp_beta: Dict[str, Optional[float]] = {}
+        for road_id, road in self.roads.items():
+            values = {c.exit_probability for c in road.cells.values() if c.exit_probability is not None}
+            if len(values) > 1:
+                raise ValueError(f"Road {road_id}: cells disagree on exit_probability {sorted(values)}")
+            ramp_beta[road_id] = next(iter(values)) if values else None
+        for road in self.roads.values():
+            for cell in road.cells.values():
+                lcm = cell.lane_change_model
+                if isinstance(lcm, MandatoryLaneChange) and lcm.lane_end == "exit":
+                    lcm.exit_probability = ramp_beta.get(str(lcm.exit_road))
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -255,6 +287,10 @@ class Network:
                             "outflow_connections": [[r, c] for (r, c) in cell.outflow_connections],
                             "fd": Network._fd_to_dict(cell.fd),
                             "lane_change_model": Network._lcm_to_dict(cell.lane_change_model),
+                            # Written only where set, so networks without off-ramp
+                            # exit probabilities serialize exactly as before.
+                            **({"exit_probability": float(cell.exit_probability)}
+                               if cell.exit_probability is not None else {}),
                         }
                         for cell_id, cell in road.cells.items()
                     },
@@ -305,6 +341,10 @@ class Network:
                     ],
                     fd=Network._fd_from_dict(cell_data.get("fd")),
                     lane_change_model=Network._lcm_from_dict(cell_data.get("lane_change_model")),
+                    exit_probability=(
+                        None if cell_data.get("exit_probability") is None
+                        else float(cell_data["exit_probability"])
+                    ),
                 )
 
             roads[road_id] = Road(
@@ -323,6 +363,7 @@ class Network:
 
         network = Network(network_id=str(data["network_id"]), roads=roads)
         network.validate()
+        network.resolve_exit_probabilities()
         return network
 
     @staticmethod
@@ -1028,6 +1069,11 @@ class MaskedSegmentRef:
     lane: int
     start_s: float
     end_s: float
+    # A pinned end sits where the LANE itself starts or ends inside the mask
+    # (an auxiliary lane inside a micro bubble). It is not a face: no flux
+    # crosses it, and move_active_masks leaves it in place while the mask moves.
+    pin_start: bool = False
+    pin_end: bool = False
 
     def validate(self) -> None:
         if self.end_s <= self.start_s:
@@ -1043,8 +1089,13 @@ class ArbitraryMaskingCell(ABC):
     connected road/lane intervals.
     """
 
-    def __init__(self, mask_id: str, network: Network, segments: List[MaskedSegmentRef]):
+    def __init__(self, mask_id: str, network: Network, segments: List[MaskedSegmentRef],
+                 group_id: Optional[str] = None):
         self.mask_id = str(mask_id)
+        # Masks with the same group_id form one micro domain (the lane masks of a
+        # bubble). A lane add/drop or ramp link between two of them is internal to
+        # the micro model and gets no macro link; see ActiveMeshBuilder.build.
+        self.group_id = str(group_id) if group_id is not None else self.mask_id
         self.network = network
         self.segments = segments
         self.rear_flow = 0.0
@@ -1100,6 +1151,38 @@ class ArbitraryMaskingCell(ABC):
         return []
 
 
+class MaskPort(ABC):
+    """A fixed (lab-frame) face between a mask group and a ramp road.
+
+    When a ramp junction lies inside a micro domain, the ramp road stays macro
+    and the link between its end cell and the masked mainline lane becomes a
+    port, identified by the ramp's road id. The mesh builder records it in
+    ``ActiveNetwork.port_links`` and the flux step asks the port for the flow,
+    instead of using the mask's moving rear/front faces.
+
+    * ``merge_flux``: ramp cell -> mask (an on-ramp). ``demand`` is the share of
+      the ramp cell's demand offered to this link (veh/s).
+    * ``diverge_flux``: mask -> ramp cell (an off-ramp). ``supply`` is the share
+      of the ramp cell's supply available to this link (veh/s).
+
+    Both return a lab-frame flow (veh/s) that must not exceed the demand /
+    supply given, and must book it against the micro side (see the bridge).
+    """
+
+    def __init__(self, port_id: str, group_id: str, kind: str):
+        if kind not in ("merge", "diverge"):
+            raise ValueError(f"MaskPort kind must be 'merge' or 'diverge', got {kind!r}")
+        self.port_id = str(port_id)
+        self.group_id = str(group_id)
+        self.kind = kind
+
+    def merge_flux(self, demand: float, sim_time: float, dt: float) -> float:
+        raise NotImplementedError(f"port {self.port_id} is a {self.kind} port")
+
+    def diverge_flux(self, supply: float, sim_time: float, dt: float) -> float:
+        raise NotImplementedError(f"port {self.port_id} is a {self.kind} port")
+
+
 @dataclass
 class ActiveCell:
     active_cell_id: str
@@ -1117,6 +1200,11 @@ class ActiveCell:
     lane_change_model: Optional[LaneChangeModel] = None
     inflow_neighbors: List[str] = field(default_factory=list)
     outflow_neighbors: List[str] = field(default_factory=list)
+    # Mask cells only: the normal (macro) base segments ActiveMeshBuilder folded
+    # into this mask because they were too short to stand alone, with the side
+    # they joined on ("front"/"rear"). Their macro mass goes to the mask (see
+    # ConservativeRemapper.base_to_active).
+    absorbed_segments: List[Tuple[Tuple[Connection, float, float], str]] = field(default_factory=list)
 
     @property
     def length(self) -> float:
@@ -1130,6 +1218,9 @@ class ActiveCell:
 @dataclass
 class ActiveNetwork:
     active_cells: Dict[str, ActiveCell] = field(default_factory=dict)
+    # (upstream active id, downstream active id) -> MaskPort id, for links between
+    # a ramp road and a micro domain (see MaskPort, ActiveMeshBuilder.build).
+    port_links: Dict[Tuple[str, str], str] = field(default_factory=dict)
 
     def ordered_ids(self) -> List[str]:
         keys = list(self.active_cells.keys())
@@ -1191,6 +1282,25 @@ class ActiveNetwork:
         for road_id in lanes_per_road:
             lanes_per_road[road_id].sort()
 
+        # Total flow across all lanes at a point, for MandatoryLaneChange's exit
+        # target. Mask cells count too (their mass is the micro vehicle count;
+        # their flow uses the FD of the base cell they cover, if any).
+        # Built lazily: networks without mandatory lanes never pay for it.
+        has_mandatory = any(isinstance(c.lane_change_model, MandatoryLaneChange)
+                            for cells in by_road_lane.values() for c in cells)
+        all_by_road: Dict[str, List[ActiveCell]] = {}
+        if has_mandatory:
+            for ac in self.active_cells.values():
+                all_by_road.setdefault(ac.road_id, []).append(ac)
+
+        def cross_section_flow(road_id: str, s: float) -> float:
+            total = 0.0
+            for ac in all_by_road.get(road_id, ()):
+                if ac.start_s <= s < ac.end_s and ac.length > 1e-12 and ac.fd is not None:
+                    rho = ac.density
+                    total += rho * ac.fd.velocity_from_density(rho)
+            return total
+
         delta: Dict[str, float] = {}
         for road_id, sorted_lanes in lanes_per_road.items():
             for idx in range(len(sorted_lanes) - 1):
@@ -1203,6 +1313,9 @@ class ActiveNetwork:
                     continue
                 for aid, d in model.lateral_delta_density_for_pair(cells_a, cells_b, dt).items():
                     delta[aid] = delta.get(aid, 0.0) + d
+                if has_mandatory:
+                    for aid, d in MandatoryLaneChange.mandatory_delta(cells_a, cells_b, dt, cross_section_flow).items():
+                        delta[aid] = delta.get(aid, 0.0) + d
         return delta
 
 
@@ -1213,13 +1326,37 @@ class ActiveMeshBuilder:
     - dynamic mask overlays
     """
 
-    def __init__(self, network: Network, masks: Dict[str, ArbitraryMaskingCell], min_cell_length: float):
+    def __init__(self, network: Network, masks: Dict[str, ArbitraryMaskingCell], min_cell_length: float,
+                 ports: Optional[Dict[str, "MaskPort"]] = None):
         self.network = network
         self.masks = masks
         self.min_cell_length = float(min_cell_length)
+        self.ports = ports or {}
+
+    def _base_linked(self, base_u: Connection, base_v: Connection) -> bool:
+        """Whether flow may pass from base cell ``base_u`` to the next base cell
+        ``base_v`` in the same lane.
+
+        The base network's ``outflow_connections`` decide. A lane that is split
+        into separate segments (an auxiliary lane that ends at one ramp and starts
+        again at another) has no connection across the gap, so its pieces must not
+        be chained. A network built with no connections at all keeps the old
+        behaviour: contiguous cells in a lane are linked.
+        """
+        if base_u == base_v:
+            return True
+        cu = self.network.get_cell(*base_u)
+        if base_v in {tuple(c) for c in cu.outflow_connections}:
+            return True
+        cv = self.network.get_cell(*base_v)
+        return (not cu.outflow_connections) and (not cv.inflow_connections)
 
     def build(self) -> ActiveNetwork:
         active = ActiveNetwork()
+        # First and last active piece of every base cell, for the cross-lane /
+        # cross-road links below.
+        first_piece: Dict[Connection, str] = {}
+        last_piece: Dict[Connection, str] = {}
 
         for road_id, road in self.network.roads.items():
             for lane in sorted(road.lane_data):
@@ -1315,22 +1452,121 @@ class ActiveMeshBuilder:
                         base_segments=list(item["base_segments"]),
                         mask_id=item["mask_id"],
                         fd=cell_fd,
-                        lane_change_model=cell_lane_change_model
+                        lane_change_model=cell_lane_change_model,
+                        absorbed_segments=list(item.get("absorbed", [])),
                     )
                     active.active_cells[active_cell_id] = ac
                     lane_active_cells.append(ac)
+                    for (base_key, s0, s1) in ac.base_segments:
+                        if (base_key not in first_piece) or (s0 < active.active_cells[first_piece[base_key]].start_s):
+                            first_piece[base_key] = active_cell_id
+                        if (base_key not in last_piece) or (s1 > active.active_cells[last_piece[base_key]].end_s):
+                            last_piece[base_key] = active_cell_id
 
-                # Link neighbours inline: cells are already emitted in start_s order
-                # within this lane, so no regrouping/sorting is needed.
-                for i, cell in enumerate(lane_active_cells):
-                    if i > 0:
-                        prev = lane_active_cells[i - 1]
-                        if not (prev.kind == "mask" and cell.kind == "mask"):
-                            cell.inflow_neighbors.append(prev.active_cell_id)
-                    if i + 1 < len(lane_active_cells):
-                        nxt = lane_active_cells[i + 1]
-                        if not (cell.kind == "mask" and nxt.kind == "mask"):
-                            cell.outflow_neighbors.append(nxt.active_cell_id)
+                # Link neighbours within the lane: cells are already emitted in
+                # start_s order. Only pieces that touch, and whose base cells are
+                # connected (see _base_linked), are chained: a lane split into
+                # segments must not pass mass across the gap between them.
+                for i in range(len(lane_active_cells) - 1):
+                    cell, nxt = lane_active_cells[i], lane_active_cells[i + 1]
+                    if cell.kind == "mask" and nxt.kind == "mask":
+                        continue
+                    if abs(cell.end_s - nxt.start_s) > 1e-6:
+                        continue
+                    if not self._base_linked(cell.base_segments[-1][0], nxt.base_segments[0][0]):
+                        continue
+                    cell.outflow_neighbors.append(nxt.active_cell_id)
+                    nxt.inflow_neighbors.append(cell.active_cell_id)
+                # Previous linking, kept for reference: chained every consecutive
+                # piece in a lane and ignored the base connections, so ramps (other
+                # roads) and lane adds/drops (other lanes) were never linked, and
+                # separate segments of one lane were linked across their gap.
+                # for i, cell in enumerate(lane_active_cells):
+                #     if i > 0:
+                #         prev = lane_active_cells[i - 1]
+                #         if not (prev.kind == "mask" and cell.kind == "mask"):
+                #             cell.inflow_neighbors.append(prev.active_cell_id)
+                #     if i + 1 < len(lane_active_cells):
+                #         nxt = lane_active_cells[i + 1]
+                #         if not (cell.kind == "mask" and nxt.kind == "mask"):
+                #             cell.outflow_neighbors.append(nxt.active_cell_id)
+
+        # Links the base network declares between different lanes (lane adds and
+        # drops) or different roads (ramp merges and diverges): from the piece
+        # holding the end of the upstream base cell to the piece holding the start
+        # of the downstream one. Networks whose connections all run along a lane
+        # (every generator in this module) get none. The same-lane links above
+        # come first in each neighbour list, so a single-lane chain reads exactly
+        # as before.
+        for road in self.network.roads.values():
+            for cell in road.cells.values():
+                base_u = (cell.road_id, cell.cell_id)
+                for target in cell.outflow_connections:
+                    base_v = (str(target[0]), str(target[1]))
+                    tgt = self.network.get_cell(*base_v)
+                    if tgt.road_id == cell.road_id and tgt.lane == cell.lane:
+                        continue
+                    u_id, v_id = last_piece.get(base_u), first_piece.get(base_v)
+                    if u_id is None or v_id is None:
+                        continue
+                    u, v = active.active_cells[u_id], active.active_cells[v_id]
+                    if u.kind == "mask" and v.kind == "mask":
+                        gu = self.masks[u.mask_id].group_id
+                        gv = self.masks[v.mask_id].group_id
+                        if gu == gv:
+                            # Inside one micro domain (a lane add/drop, or a ramp the
+                            # domain covers): the micro model moves those vehicles.
+                            continue
+                        raise NotImplementedError(
+                            f"Connection {base_u} -> {base_v} joins two different micro domains "
+                            f"({gu}, {gv}); there is no flux rule between micro domains."
+                        )
+                    if u.kind == "mask" or v.kind == "mask":
+                        masked, other = (u, v) if u.kind == "mask" else (v, u)
+                        if other.road_id == masked.road_id:
+                            # A lane add/drop at the edge of a micro domain: the
+                            # auxiliary lane is masked up to its own start (or end),
+                            # the neighbour lane is not. This is the masked lane's
+                            # rear face (traffic entering it from the lane behind)
+                            # or front face (leaving into the lane ahead), solved
+                            # by its Riemann flux like any face, provided the
+                            # masked lane has no other face on that side.
+                            if masked is v:
+                                same = [n for n in v.inflow_neighbors
+                                        if active.active_cells[n].road_id == v.road_id
+                                        and active.active_cells[n].lane == v.lane]
+                            else:
+                                same = [n for n in u.outflow_neighbors
+                                        if active.active_cells[n].road_id == u.road_id
+                                        and active.active_cells[n].lane == u.lane]
+                            if same:
+                                raise NotImplementedError(
+                                    f"Lane connection {base_u} -> {base_v} would give mask {masked.mask_id} a "
+                                    f"second {'rear' if masked is v else 'front'} face (it already has {same}).")
+                            if v_id not in u.outflow_neighbors:
+                                u.outflow_neighbors.append(v_id)
+                                v.inflow_neighbors.append(u_id)
+                            continue
+                            # Before: any one-side-masked lane add/drop raised.
+                            # raise NotImplementedError(
+                            #     f"Lane connection {base_u} -> {base_v} has only one side masked "
+                            #     f"({masked.mask_id}); mask lane {other.lane} of road {other.road_id} too.")
+                        port = self.ports.get(other.road_id)
+                        if port is None or port.group_id != self.masks[masked.mask_id].group_id:
+                            # Previously every cross link touching a mask raised here.
+                            raise NotImplementedError(
+                                f"Ramp connection {base_u} -> {base_v} touches mask {masked.mask_id} but no "
+                                f"MaskPort '{other.road_id}' is registered for its group; register one, "
+                                f"or keep the micro bubble clear of the junction."
+                            )
+                        expected = "merge" if u is other else "diverge"
+                        if port.kind != expected:
+                            raise ValueError(f"MaskPort {port.port_id} is a {port.kind} port, "
+                                             f"but {base_u} -> {base_v} is a {expected}")
+                        active.port_links[(u_id, v_id)] = port.port_id
+                    if v_id not in u.outflow_neighbors:
+                        u.outflow_neighbors.append(v_id)
+                        v.inflow_neighbors.append(u_id)
 
         return active
 
@@ -1370,9 +1606,28 @@ class ActiveMeshBuilder:
                     out.append(cur)
                     i += 1
                     continue
+                if cur["kind"] == "mask":
+                    # A short MASK piece (an auxiliary lane just entering or about to
+                    # leave a micro bubble) keeps its identity: merged into a normal
+                    # neighbour it would turn micro territory into a macro cell. Mask
+                    # cells are solved by the micro model, so their length sets no
+                    # CFL limit. (Full-width bubbles are never this short, so runs
+                    # without auxiliary-lane masks are unaffected.)
+                    out.append(cur)
+                    i += 1
+                    continue
 
-                left_ok = len(out) > 0
-                right_ok = (i + 1) < len(intervals)
+                # A neighbour qualifies only if it touches this piece. A lane that
+                # exists in separate stretches (auxiliary lanes) has gaps between its
+                # pieces; merging across one made a single cell span hundreds of
+                # metres where the lane does not exist, linked to both stretches.
+                # (Every piece of a contiguous lane touches its neighbours, so this
+                # changes nothing for such lanes.)
+                left_ok = len(out) > 0 and abs(out[-1]["end_s"] - cur["start_s"]) < 1e-9
+                right_ok = (i + 1) < len(intervals) and abs(intervals[i + 1]["start_s"] - cur["end_s"]) < 1e-9
+                # Before: any previous / next piece, touching or not.
+                # left_ok = len(out) > 0
+                # right_ok = (i + 1) < len(intervals)
 
                 chosen = None
                 if left_ok:
@@ -1389,6 +1644,12 @@ class ActiveMeshBuilder:
                     chosen = "right"
 
                 if chosen == "left":
+                    if out[-1]["kind"] == "mask" and cur["kind"] == "normal":
+                        # A normal piece folded into a mask (downstream of it): its
+                        # macro mass is credited to the mask's front side in
+                        # ConservativeRemapper.base_to_active instead of being lost.
+                        out[-1]["absorbed"] = list(out[-1].get("absorbed", [])) + \
+                            [(seg, "front") for seg in cur["base_segments"]]
                     out[-1]["end_s"] = cur["end_s"]
                     out[-1]["base_segments"].extend(cur["base_segments"])
                     changed = True
@@ -1397,6 +1658,10 @@ class ActiveMeshBuilder:
                     # base_segments is rebuilt as a fresh list below, so a shallow
                     # dict copy is safe (the original list is never mutated).
                     right = dict(intervals[i + 1])
+                    if right["kind"] == "mask" and cur["kind"] == "normal":
+                        # Folded into a mask from upstream: credited to its rear side.
+                        right["absorbed"] = list(right.get("absorbed", [])) + \
+                            [(seg, "rear") for seg in cur["base_segments"]]
                     right["start_s"] = cur["start_s"]
                     right["base_segments"] = list(cur["base_segments"]) + list(right["base_segments"])
                     out.append(right)
@@ -1419,6 +1684,36 @@ class ConservativeRemapper:
         # length (= sum of overlaps with normal active cells), not the full base
         # length. Otherwise mass on partially-masked base cells decays each cycle
         # because mass intended for the masked portion is silently dropped.
+        #
+        # Normal pieces ActiveMeshBuilder folded into a mask (too short to stand
+        # alone; see ActiveCell.absorbed_segments) would lose their macro mass the
+        # same way. That mass is handed to the mask instead: exactly what this
+        # remap drops from the base cell, density * (length the mass was spread
+        # over - length normal cells still cover). Non-zero only on the step the
+        # piece is first absorbed; afterwards the base cell holds no mass for it.
+        absorbing = [ac for ac in active.active_cells.values() if ac.kind == "mask" and ac.absorbed_segments]
+        if absorbing:
+            normal_cover: Dict[Connection, float] = {}
+            for ac in active.active_cells.values():
+                if ac.kind == "normal":
+                    for (base_key, s0, s1) in ac.base_segments:
+                        normal_cover[base_key] = normal_cover.get(base_key, 0.0) + (s1 - s0)
+            credited: Set[Connection] = set()
+            for ac in absorbing:
+                mask = simulation.masking_cells[ac.mask_id]
+                absorb = getattr(mask, "absorb_macro_mass", None)
+                for (base_key, s0, s1), side in ac.absorbed_segments:
+                    if base_key in credited:
+                        continue
+                    credited.add(base_key)
+                    cell = network.get_cell(*base_key)
+                    macro_len = cell.macro_length if cell.macro_length is not None else cell.length
+                    if macro_len <= 1e-12:
+                        continue
+                    dropped = (cell.mass / macro_len) * max(0.0, macro_len - normal_cover.get(base_key, 0.0))
+                    if dropped > 0.0 and absorb is not None:
+                        absorb(dropped, side)
+
         for ac in active.active_cells.values():
             total_mass = 0.0
             # Velocity is intensive, so it is transported as a mass-weighted average
@@ -1573,27 +1868,57 @@ class ConservativeRemapper:
             if dx == 0.0:
                 continue
 
+            # Pinned segment ends (where an auxiliary lane starts/ends inside the
+            # mask) stay put; only the moving faces advance by dx.
+            pins = {(seg.road_id, seg.lane): (seg.pin_start, seg.pin_end) for seg in mask.segments}
+
             shifted: Set[str] = set()
             for mac in mask_active_cells.get(mask_id, []):
                 old_start = float(mac.start_s)
                 old_end = float(mac.end_s)
+                pin_start, pin_end = pins.get((mac.road_id, mac.lane), (False, False))
+                dx_start = 0.0 if pin_start else dx
+                dx_end = 0.0 if pin_end else dx
+                # A moving face that would run into a pinned end this step stops just
+                # short of it: the segment's owner drops it at the next rebuild, once
+                # the face is past the lane's end. (The lane cannot be dropped any
+                # earlier: its lane add/drop link would then touch one masked side.)
+                min_len = 1e-6
+                if pin_end and not pin_start:
+                    dx_start = min(dx_start, (old_end - old_start) - min_len)
+                if pin_start and not pin_end:
+                    dx_end = max(dx_end, -((old_end - old_start) - min_len))
                 lane_cells = cells_by_road_lane.get((mac.road_id, mac.lane), [])
                 for other in lane_cells:
                     if other is mac or other.kind == "mask":
                         continue
-                    if abs(other.end_s - old_start) < TOL:
-                        other.end_s = float(other.end_s + dx)
+                    if abs(other.end_s - old_start) < TOL and dx_start != 0.0:
+                        other.end_s = float(other.end_s + dx_start)
                         shifted.add(other.active_cell_id)
-                    if abs(other.start_s - old_end) < TOL:
-                        other.start_s = float(other.start_s + dx)
+                    if abs(other.start_s - old_end) < TOL and dx_end != 0.0:
+                        other.start_s = float(other.start_s + dx_end)
                         shifted.add(other.active_cell_id)
-                mac.start_s = float(old_start + dx)
-                mac.end_s = float(old_end + dx)
+                mac.start_s = float(old_start + dx_start)
+                mac.end_s = float(old_end + dx_end)
+                if mac.end_s <= mac.start_s:
+                    raise ValueError(f"Mask {mask_id} lane {mac.lane} collapsed while moving "
+                                     f"([{mac.start_s}, {mac.end_s}]); its owner must drop a segment "
+                                     f"before a moving face reaches its pinned end.")
                 shifted.add(mac.active_cell_id)
 
             for seg in mask.segments:
-                seg.start_s = float(seg.start_s + dx)
-                seg.end_s = float(seg.end_s + dx)
+                if not seg.pin_start:
+                    seg.start_s = float(seg.start_s + dx)
+                if not seg.pin_end:
+                    seg.end_s = float(seg.end_s + dx)
+                if seg.end_s - seg.start_s < 1e-6:  # clamped against a pinned end, as above
+                    if seg.pin_end:
+                        seg.start_s = seg.end_s - 1e-6
+                    else:
+                        seg.end_s = seg.start_s + 1e-6
+            # Before pinned ends: every mask cell, its abutting neighbours and every
+            # segment moved by dx at both ends.
+            # (mac.start_s = old_start + dx; mac.end_s = old_end + dx; seg.* += dx)
 
             for aid in shifted:
                 recompute_base_segments(active.active_cells[aid])
@@ -1763,6 +2088,48 @@ class NoLaneChange(LaneChangeModel):
         return {}
 
 
+def _lane_is_sorted(cells: List[ActiveCell]) -> bool:
+    """Cells in non-decreasing start_s, all the sweep in _overlapping_pairs relies on."""
+    return all(cells[i].start_s <= cells[i + 1].start_s for i in range(len(cells) - 1))
+
+
+def _overlapping_pairs(cells_a: List[ActiveCell], cells_b: List[ActiveCell]):
+    """Yield (ca, cb, lo, hi) for every pair whose extents overlap (hi - lo > 0).
+
+    Same pairs, in the same order (ca outer, cb inner, both in list order), as
+        for ca in cells_a:
+            for cb in cells_b:
+                if min(ends) - max(starts) > 0: ...
+    so each cell's contributions accumulate in the same order and the results are
+    identical to the nested loop. When both lists are sorted by start_s (as
+    ActiveNetwork.lateral_delta_density passes them) it sweeps instead:
+    O(len_a + len_b) rather than O(len_a * len_b), which was ~60% of a step on
+    the full corridor. Any other input falls back to the full scan.
+    """
+    if not (_lane_is_sorted(cells_a) and _lane_is_sorted(cells_b)):
+        for ca in cells_a:
+            for cb in cells_b:
+                lo = max(ca.start_s, cb.start_s)
+                hi = min(ca.end_s, cb.end_s)
+                if hi - lo > 0.0:
+                    yield ca, cb, lo, hi
+        return
+    first = 0
+    n_b = len(cells_b)
+    for ca in cells_a:
+        # cells_b ending at or before ca starts cannot overlap ca or any later cell of a.
+        while first < n_b and cells_b[first].end_s <= ca.start_s:
+            first += 1
+        j = first
+        while j < n_b and cells_b[j].start_s < ca.end_s:
+            cb = cells_b[j]
+            lo = max(ca.start_s, cb.start_s)
+            hi = min(ca.end_s, cb.end_s)
+            if hi - lo > 0.0:
+                yield ca, cb, lo, hi
+            j += 1
+
+
 @dataclass
 class SpeedIncentiveLaneChange(LaneChangeModel):
     """
@@ -1783,30 +2150,169 @@ class SpeedIncentiveLaneChange(LaneChangeModel):
     ) -> Dict[str, float]:
         delta: Dict[str, float] = {}
 
-        for ca in cells_a:
-            for cb in cells_b:
-                overlap = min(ca.end_s, cb.end_s) - max(ca.start_s, cb.start_s)
-                if overlap <= 0.0:
+        # All-pairs scan, before (same pairs, same order; see _overlapping_pairs):
+        # for ca in cells_a:
+        #     for cb in cells_b:
+        #         overlap = min(ca.end_s, cb.end_s) - max(ca.start_s, cb.start_s)
+        #         if overlap <= 0.0:
+        #             continue
+        for ca, cb, lo, hi in _overlapping_pairs(cells_a, cells_b):
+            overlap = hi - lo
+
+            rho_a = ca.density
+            rho_b = cb.density
+            v_a = ca.fd.velocity_from_density(rho_a)
+            v_b = cb.fd.velocity_from_density(rho_b)
+            p_gap_a = max(0.0, 1.0 - rho_a / ca.fd.rho_j)
+            p_gap_b = max(0.0, 1.0 - rho_b / cb.fd.rho_j)
+
+            # Net density flux rate from lane_a -> lane_b (veh/m/s)
+            dv_ab = max(v_b - v_a, 0.0) / max(ca.fd.v_f, 1e-9)
+            dv_ba = max(v_a - v_b, 0.0) / max(cb.fd.v_f, 1e-9)
+            s_lat = (self.lambda_lc * dv_ab * rho_a * p_gap_b
+                    - self.lambda_lc * dv_ba * rho_b * p_gap_a)
+
+            # Vehicles transferred over the shared boundary in this timestep
+            vehicles = s_lat * overlap * dt
+            delta[ca.active_cell_id] = delta.get(ca.active_cell_id, 0.0) - vehicles / ca.length
+            delta[cb.active_cell_id] = delta.get(cb.active_cell_id, 0.0) + vehicles / cb.length
+
+        return delta
+
+
+@dataclass
+class MandatoryLaneChange(SpeedIncentiveLaneChange):
+    """Speed-incentive lane changing plus a mandatory term for a lane that ENDS.
+
+    Carried by the cells of an auxiliary lane, with the absolute s at which the
+    lane ends (``lane_end_s``) and how:
+
+    * ``"drop"``: the lane merges into its neighbour. Its target density is 0.
+    * ``"exit"``: the lane ends in the off-ramp ``exit_road``. Its target is to
+      carry ``exit_probability`` (the ramp's, resolved at load by
+      Network.resolve_exit_probabilities) times the cross-section flow, i.e.
+      density min(beta * Q / v_f, rho_c) on the free-flow branch, so by
+      the gore the lane carries the exiting share of all traffic: through
+      traffic is moved out of it and exiting traffic into it. With no
+      exit_probability the mandatory term is off and the lane behaves as
+      before (speed incentive only).
+
+    The mandatory exchange relaxes the lane toward its target over the distance
+    left, faster as the end nears:
+
+        rate = (rho_lane - rho_target) * v_source / max(d, min_distance_m)   [veh/m/s]
+
+    where d is the distance from the overlap's midpoint to the lane end and
+    v_source is the speed of the lane vehicles leave. It is scaled by the
+    receiving lane's gap acceptance (1 - rho/rho_j), as the speed term is, and
+    capped at the vehicles present in the source over the overlap. Mass is
+    exchanged pairwise, so it is conserved exactly.
+
+    The speed-incentive part is inherited unchanged. The mandatory part is added
+    by ActiveNetwork.lateral_delta_density for every adjacent lane pair, whichever
+    lane's model is used for the pair (see ``mandatory_delta``).
+    """
+    lane_end_s: float = 0.0
+    lane_end: str = "drop"
+    exit_road: Optional[str] = None
+    min_distance_m: float = 50.0
+    exit_probability: Optional[float] = field(default=None, compare=False)
+
+    def lateral_delta_density_for_pair(
+        self,
+        cells_a: List[ActiveCell],
+        cells_b: List[ActiveCell],
+        dt: float,
+    ) -> Dict[str, float]:
+        """Speed-incentive exchange, except that nobody changes INTO a lane that
+        ends for speed alone: an exit-only or dropping lane is entered by the
+        mandatory term (mandatory_delta) and nothing else. Without this the
+        usually faster auxiliary lane draws through traffic that then has to
+        leave at the gore, and an exit takes several times its share.
+        Moves out of the ending lane are kept."""
+        delta: Dict[str, float] = {}
+        # All-pairs scan, before (same pairs, same order; see _overlapping_pairs):
+        # for ca in cells_a:
+        #     for cb in cells_b:
+        #         overlap = min(ca.end_s, cb.end_s) - max(ca.start_s, cb.start_s)
+        #         if overlap <= 0.0:
+        #             continue
+        for ca, cb, lo, hi in _overlapping_pairs(cells_a, cells_b):
+            overlap = hi - lo
+            rho_a, rho_b = ca.density, cb.density
+            v_a = ca.fd.velocity_from_density(rho_a)
+            v_b = cb.fd.velocity_from_density(rho_b)
+            p_gap_a = max(0.0, 1.0 - rho_a / ca.fd.rho_j)
+            p_gap_b = max(0.0, 1.0 - rho_b / cb.fd.rho_j)
+            lam_a = ca.lane_change_model.lambda_lc if isinstance(ca.lane_change_model, SpeedIncentiveLaneChange) else self.lambda_lc
+            lam_b = cb.lane_change_model.lambda_lc if isinstance(cb.lane_change_model, SpeedIncentiveLaneChange) else self.lambda_lc
+            a_to_b = lam_a * max(v_b - v_a, 0.0) / max(ca.fd.v_f, 1e-9) * rho_a * p_gap_b
+            b_to_a = lam_b * max(v_a - v_b, 0.0) / max(cb.fd.v_f, 1e-9) * rho_b * p_gap_a
+            if isinstance(cb.lane_change_model, MandatoryLaneChange):
+                a_to_b = 0.0
+            if isinstance(ca.lane_change_model, MandatoryLaneChange):
+                b_to_a = 0.0
+            vehicles = (a_to_b - b_to_a) * overlap * dt
+            delta[ca.active_cell_id] = delta.get(ca.active_cell_id, 0.0) - vehicles / ca.length
+            delta[cb.active_cell_id] = delta.get(cb.active_cell_id, 0.0) + vehicles / cb.length
+        return delta
+
+    @staticmethod
+    def mandatory_delta(
+        cells_a: List["ActiveCell"],
+        cells_b: List["ActiveCell"],
+        dt: float,
+        cross_section_flow,
+    ) -> Dict[str, float]:
+        """Mandatory exchange between two adjacent lanes. ``cross_section_flow``
+        is a callable (road_id, s) -> total flow across all lanes at s."""
+        delta: Dict[str, float] = {}
+        # Skip lane pairs with no mandatory cell: the loop below would add nothing.
+        if not any(isinstance(c.lane_change_model, MandatoryLaneChange) for c in cells_a) and \
+                not any(isinstance(c.lane_change_model, MandatoryLaneChange) for c in cells_b):
+            return delta
+        # All-pairs scan, before (same pairs, same order; see _overlapping_pairs):
+        # for ca in cells_a:
+        #     for cb in cells_b:
+        #         lo = max(ca.start_s, cb.start_s)
+        #         hi = min(ca.end_s, cb.end_s)
+        #         overlap = hi - lo
+        #         if overlap <= 0.0:
+        #             continue
+        for ca, cb, lo, hi in _overlapping_pairs(cells_a, cells_b):
+            overlap = hi - lo
+            for e, o in ((ca, cb), (cb, ca)):
+                lcm = e.lane_change_model
+                if not isinstance(lcm, MandatoryLaneChange):
                     continue
-
-                rho_a = ca.density
-                rho_b = cb.density
-                v_a = ca.fd.velocity_from_density(rho_a)
-                v_b = cb.fd.velocity_from_density(rho_b)
-                p_gap_a = max(0.0, 1.0 - rho_a / ca.fd.rho_j)
-                p_gap_b = max(0.0, 1.0 - rho_b / cb.fd.rho_j)
-
-                # Net density flux rate from lane_a -> lane_b (veh/m/s)
-                dv_ab = max(v_b - v_a, 0.0) / max(ca.fd.v_f, 1e-9)
-                dv_ba = max(v_a - v_b, 0.0) / max(cb.fd.v_f, 1e-9)
-                s_lat = (self.lambda_lc * dv_ab * rho_a * p_gap_b
-                       - self.lambda_lc * dv_ba * rho_b * p_gap_a)
-
-                # Vehicles transferred over the shared boundary in this timestep
-                vehicles = s_lat * overlap * dt
-                delta[ca.active_cell_id] = delta.get(ca.active_cell_id, 0.0) - vehicles / ca.length
-                delta[cb.active_cell_id] = delta.get(cb.active_cell_id, 0.0) + vehicles / cb.length
-
+                if lcm.lane_end == "exit":
+                    if lcm.exit_probability is None:
+                        continue
+                    # The exit lane should carry beta of the cross-section FLOW. It is
+                    # normally uncongested while the through lanes may not be, so a
+                    # density share would overshoot; invert on the free-flow branch.
+                    q_t = float(lcm.exit_probability) * float(cross_section_flow(e.road_id, 0.5 * (lo + hi)))
+                    rho_t = min(q_t / e.fd.v_f, e.fd.rho_c)
+                    # Density share, before: overshot the exit ~2x when the through
+                    # lanes were congested.
+                    # rho_t = float(lcm.exit_probability) * float(cross_section_density(e.road_id, 0.5 * (lo + hi)))
+                elif lcm.lane_end == "drop":
+                    rho_t = 0.0
+                else:
+                    raise ValueError(f"MandatoryLaneChange.lane_end must be 'drop' or 'exit', got {lcm.lane_end!r}")
+                d = max(lcm.lane_end_s - 0.5 * (lo + hi), lcm.min_distance_m)
+                rho_e, rho_o = e.density, o.density
+                excess = rho_e - rho_t
+                if excess > 0.0:      # out of the ending lane
+                    rate = excess * e.fd.velocity_from_density(rho_e) / d
+                    rate *= max(0.0, 1.0 - rho_o / o.fd.rho_j)
+                    vehicles = min(rate * overlap * dt, rho_e * overlap)
+                else:                 # into it
+                    rate = excess * o.fd.velocity_from_density(rho_o) / d
+                    rate *= max(0.0, 1.0 - rho_e / e.fd.rho_j)
+                    vehicles = max(rate * overlap * dt, -rho_o * overlap)
+                delta[e.active_cell_id] = delta.get(e.active_cell_id, 0.0) - vehicles / e.length
+                delta[o.active_cell_id] = delta.get(o.active_cell_id, 0.0) + vehicles / o.length
         return delta
 
 
@@ -1881,6 +2387,18 @@ class METANETParams:
     r: float = 0.0    # on-ramp inflow (veh/s), source term in eq. (1)
     beta: float = 0.0  # off-ramp split ratio (dimensionless), eq. (1)
     lanes: float = 1.0  # lambda: lanes aggregated into one cell, eq. (1)
+    # Standard network METANET's merge speed drop, applied where on-ramp cells feed
+    # this cell: -merge_delta * T * r * v / (L * lambda * (rho/lambda + kappa)),
+    # r the ramp flow entering. 0 (the paper's model) disables it.
+    merge_delta: float = 0.0
+    # Supply constraint (METANET with a CTM-style receiving limit; not in the paper):
+    # jam density per lane (veh/m/lane). With it, a cell accepts at most
+    #   lambda * Q_cap * clip((rho_max - rho/lambda) / (rho_max - rho_crit), 0, 1),
+    # Q_cap = rho_crit * v_free * exp(-1/alpha) the per-lane capacity of V[rho] --
+    # the form of METANET's on-ramp origin limit, applied to every cell -- so a
+    # stalled cell cannot swallow upstream traffic without bound. None (default):
+    # no limit, plain METANET.
+    rho_max: Optional[float] = None
 
     @classmethod
     def from_paper_units(
@@ -1894,6 +2412,8 @@ class METANETParams:
         r_veh_per_h: float = 0.0,
         beta: float = 0.0,
         lanes: float = 1.0,
+        merge_delta: float = 0.0,
+        rho_max_veh_per_km_lane: Optional[float] = None,
     ) -> "METANETParams":
         """Build from the paper's units (hours, km, km/h, veh/km/lane).
 
@@ -1911,6 +2431,8 @@ class METANETParams:
             r=float(r_veh_per_h) / 3600.0,
             beta=float(beta),
             lanes=float(lanes),
+            merge_delta=float(merge_delta),
+            rho_max=None if rho_max_veh_per_km_lane is None else float(rho_max_veh_per_km_lane) / 1000.0,
         )
 
     @classmethod
@@ -1928,6 +2450,17 @@ class METANETParams:
     def per_lane_density(self, rho: float) -> float:
         """Paper's rho/lambda: total cell density -> per-lane density (veh/m/lane)."""
         return float(rho) / self.lanes if self.lanes > 0.0 else float(rho)
+
+    def capacity_per_lane(self) -> float:
+        """Peak of the equilibrium flow rho*V[rho] per lane: rho_crit v_free e^(-1/alpha) (veh/s)."""
+        return self.rho_crit * self.v_free * math.exp(-1.0 / self.alpha)
+
+    def supply(self, rho: float) -> float:
+        """Receiving flow of a cell at total density rho (veh/s); inf without rho_max."""
+        if self.rho_max is None:
+            return math.inf
+        frac = (self.rho_max - self.per_lane_density(rho)) / max(self.rho_max - self.rho_crit, 1e-9)
+        return self.lanes * self.capacity_per_lane() * min(1.0, max(0.0, frac))
 
     def equilibrium_speed(self, rho: float) -> float:
         """V[rho] from eq. (4): v* exp[-(1/alpha) ((rho/lambda) / rho*)^alpha].
@@ -1967,6 +2500,35 @@ class METANETModel(MacroModel):
     Boundary conditions follow the paper: upstream demand (via the simulation's
     `inflow_boundary_map`) and downstream density (via `downstream_density_map`).
     Where either is unset the corresponding gradient term is taken as zero.
+
+    Multilane form (the paper's lambda_x, segment-varying, with time-varying ramps):
+
+    - lambda_x is `per_cell_params[key].lanes` and may be fractional: the paper's
+      length-weighted average lane count of a segment in which a lane starts or
+      ends (e.g. 4.25). Totals (density, flow, ramp terms) stay totals; only eq. (3)
+      and eq. (4) use the per-lane density rho/lambda.
+    - The downstream ghost of eq. (3)'s anticipation term, rho_{t,N+1}/lambda_{N+1},
+      is converted with the ghost's OWN lane count when `downstream_lanes_map` has
+      it (else with the last cell's, as before).
+    - On-ramp inflow r_{t,x} (veh/s) and off-ramp split ratio beta_{t,x} may vary
+      per step: `onramp_flow_schedule` / `offramp_split_schedule` map a cell key to
+      a sequence indexed by step k = floor((t - schedule_origin) / schedule_step),
+      clamped to the sequence; where a cell has a schedule it overrides the
+      constant `METANETParams.r` / `.beta`. The paper's segment-varying,
+      time-varying ("SV-TV") configuration is exactly per_cell_params + these.
+
+    Network form (ramps as cells of their own roads, standard network METANET):
+
+    - Merge (a cell with several feeding cells): the convection term's upstream
+      speed is the flow-weighted mean sum(q v)/sum(q) of the feeders, over the
+      cell's own length; on-ramp traffic entering (feeders on other roads) also
+      slows it by -merge_delta * T * r * v / (L * lambda * (rho/lambda + kappa)).
+    - Diverge (several receiving cells): anticipation uses the virtual downstream
+      per-lane density sum(rho_l^2)/sum(rho_l) over the receivers, over the cell's
+      own length. The flow split itself is the simulation's off-ramp diverge
+      (Cell.exit_probability, Simulation._diverge_edge_demands).
+    - Neighbours on different roads are half of each cell's length apart.
+    Single-chain networks (the 1-mile ones) never meet these branches.
     """
 
     def __init__(
@@ -1977,11 +2539,33 @@ class METANETModel(MacroModel):
         downstream_density_map: Optional[Dict[Connection, float]] = None,
         v_min: float = 0.0,
         clamp_to_v_free: bool = False,
+        downstream_lanes_map: Optional[Dict[Connection, float]] = None,
+        onramp_flow_schedule: Optional[Dict[Connection, Sequence[float]]] = None,
+        offramp_split_schedule: Optional[Dict[Connection, Sequence[float]]] = None,
+        schedule_origin: float = 0.0,
+        schedule_step: float = 1.0,
+        speed_noise_kmh: float = 0.0,
+        noise_seed: Optional[int] = None,
+        noise_roads: Optional[Sequence[str]] = None,
     ):
         self.params = params
+        # Process noise on eq. (3) (as in Wang & Papageorgiou's stochastic METANET):
+        # each step v += sigma_step * N(0, 1) per cell, with sigma_step scaled as
+        # space-time white noise so it means the same on any grid:
+        #   sigma_step = speed_noise_kmh * sqrt(dt / 60 s) * sqrt(100 m / L)   (km/h)
+        # i.e. speed_noise_kmh is the std accumulated over one minute by a 100 m cell.
+        # Only cells of `noise_roads` (None = all) get noise; 0 = deterministic.
+        self.speed_noise_kmh = float(speed_noise_kmh)
+        self.noise_roads = set(noise_roads) if noise_roads is not None else None
+        self._noise_rng = np.random.default_rng(noise_seed)
         self.per_cell_params = per_cell_params or {}
         self.upstream_velocity_map = upstream_velocity_map or {}
         self.downstream_density_map = downstream_density_map or {}
+        self.downstream_lanes_map = downstream_lanes_map or {}
+        self.onramp_flow_schedule = onramp_flow_schedule or {}
+        self.offramp_split_schedule = offramp_split_schedule or {}
+        self.schedule_origin = float(schedule_origin)
+        self.schedule_step = float(schedule_step)
         # Speeds are floored because a negative mean speed would reverse the upwind
         # flux of eq. (2) and break the scheme. The paper specifies no upper clamp,
         # so v may transiently exceed v_free unless clamp_to_v_free is set.
@@ -2014,17 +2598,34 @@ class METANETModel(MacroModel):
         return max(0.0, float(ac.density) * float(v))
 
     def receiving_flow(self, ac: "ActiveCell") -> float:
-        # METANET has no supply function: a cell accepts whatever is sent to it.
-        return math.inf
+        # Plain METANET has no supply function: a cell accepts whatever is sent to it.
+        # With METANETParams.rho_max set (supply constraint), the jam-density limit.
+        return self.params_for(ac).supply(float(ac.density))
+        # Before the supply constraint:
+        # return math.inf
 
     def boundary_capacity(self, ac: "ActiveCell") -> Optional[float]:
         # Free outflow at the downstream end unless outflow_boundary_map says otherwise.
         return None
 
+    # Regularisers of network METANET's junction averages (SI): flow-weighted
+    # incoming speed sum(q v)/(sum q + eps), virtual downstream density
+    # sum(rho^2)/(sum rho + eps). sim_calibration_metanet_network_full.py uses the
+    # same values in its units, so the two stay identical.
+    JUNCTION_FLOW_EPS = 1e-3 / 3600.0      # veh/s
+    JUNCTION_DENSITY_EPS = 1e-9            # veh/m/lane
+
     @staticmethod
     def _centre_distance(a: "ActiveCell", b: "ActiveCell") -> float:
+        if a.road_id != b.road_id:
+            # Neighbours on different roads (a ramp and its mainline) have unrelated
+            # s coordinates; adjacent cells are half of each length apart.
+            return 0.5 * (a.length + b.length)
         d = abs(((b.start_s + b.end_s) - (a.start_s + a.end_s)) * 0.5)
         return d if d > 1e-9 else max(a.length, 1e-9)
+        # Before cross-road neighbours: s difference only (wrong across roads).
+        # d = abs(((b.start_s + b.end_s) - (a.start_s + a.end_s)) * 0.5)
+        # return d if d > 1e-9 else max(a.length, 1e-9)
 
     def advance(self, simulation: "Simulation", active: "ActiveNetwork") -> None:
         dt = float(simulation.time_resolution)
@@ -2043,7 +2644,24 @@ class METANETModel(MacroModel):
             # --- upwind neighbour: supplies v_{t,x-1} for the convection term ---
             v_up, dx_up = v, ac.length
             up = self._neighbour(cells, ac.inflow_neighbors)
-            if up is not None:
+            # Flow from feeders on other roads at a merge (on-ramps), for the merge term.
+            # A single cross-road feeder is an off-ramp's mainline, not a merge.
+            ramp_inflow = 0.0
+            if len(ac.inflow_neighbors) > 1:
+                # Network METANET merge: the incoming speed is the flow-weighted mean
+                # of the feeding cells', over this cell's own length.
+                num = den = 0.0
+                for nid in ac.inflow_neighbors:
+                    prev_n = self._prev.get(nid)
+                    if prev_n is None:
+                        continue
+                    q_n = prev_n[0] * prev_n[1]
+                    num += q_n * prev_n[1]
+                    den += q_n
+                    if cells[nid].road_id != ac.road_id:
+                        ramp_inflow += q_n
+                v_up = (num + self.JUNCTION_FLOW_EPS * v) / (den + self.JUNCTION_FLOW_EPS)
+            elif up is not None:
                 # HYBRID SEAM: a mask neighbour has no macro speed state (velocity is
                 # None inside the bubble), so we fall back to zero-gradient. Coupling
                 # a second-order macro model to the micro region means handing the
@@ -2065,7 +2683,20 @@ class METANETModel(MacroModel):
             rho_lane = p.per_lane_density(rho)
             rho_dn_lane, dx_dn = rho_lane, ac.length
             dn = self._neighbour(cells, ac.outflow_neighbors)
-            if dn is not None:
+            if len(ac.outflow_neighbors) > 1:
+                # Network METANET diverge: the virtual downstream (per-lane) density
+                # sum(rho_l^2) / sum(rho_l) over the receiving cells, over this cell's
+                # own length.
+                num = den = 0.0
+                for nid in ac.outflow_neighbors:
+                    prev_n = self._prev.get(nid)
+                    if prev_n is None:
+                        continue
+                    rl = self.params_for(cells[nid]).per_lane_density(prev_n[0])
+                    num += rl * rl
+                    den += rl
+                rho_dn_lane = num / (den + self.JUNCTION_DENSITY_EPS)
+            elif dn is not None:
                 # HYBRID SEAM: mask density is micro-derived; using it here would
                 # feed micro state into the macro speed update. Deliberately left as
                 # zero-gradient until the hybrid coupling is designed.
@@ -2076,10 +2707,18 @@ class METANETModel(MacroModel):
             else:
                 key = ac.base_segments[-1][0] if ac.base_segments else None
                 if key in self.downstream_density_map:
-                    # Map values follow the cell convention: total across `lanes`.
-                    rho_dn_lane = p.per_lane_density(
-                        float(self.downstream_density_map[key])
-                    )
+                    # Map values follow the cell convention: total across the ghost's
+                    # lanes, lambda_{N+1} (downstream_lanes_map), else this cell's.
+                    rho_ghost = float(self.downstream_density_map[key])
+                    lanes_ghost = self.downstream_lanes_map.get(key)
+                    if lanes_ghost is not None and float(lanes_ghost) > 0.0:
+                        rho_dn_lane = rho_ghost / float(lanes_ghost)
+                    else:
+                        rho_dn_lane = p.per_lane_density(rho_ghost)
+                    # Before downstream_lanes_map: always this cell's lane count.
+                    # rho_dn_lane = p.per_lane_density(
+                    #     float(self.downstream_density_map[key])
+                    # )
 
             # eq. (3), evaluated wholly at time t.
             relaxation = (dt / p.tau) * (p.equilibrium_speed(rho) - v)
@@ -2088,7 +2727,16 @@ class METANETModel(MacroModel):
                 (p.eta * dt) / (p.tau * dx_dn)
                 * (rho_dn_lane - rho_lane) / (rho_lane + p.kappa)
             )
-            v_new = v + relaxation + convection - anticipation
+            # Network METANET merge speed drop for traffic entering from on-ramps.
+            merge = 0.0
+            if p.merge_delta != 0.0 and ramp_inflow > 0.0:
+                merge = p.merge_delta * dt * ramp_inflow * v / (ac.length * p.lanes * (rho_lane + p.kappa))
+            v_new = v + relaxation + convection - anticipation - merge
+            # Before junctions: no merge term.
+            # v_new = v + relaxation + convection - anticipation
+            if self.speed_noise_kmh > 0.0 and (self.noise_roads is None or ac.road_id in self.noise_roads):
+                sigma = (self.speed_noise_kmh / 3.6) * math.sqrt(dt / 60.0) * math.sqrt(100.0 / max(ac.length, 1e-9))
+                v_new += sigma * float(self._noise_rng.standard_normal())
 
             if self.clamp_to_v_free:
                 v_new = min(v_new, p.v_free)
@@ -2097,12 +2745,35 @@ class METANETModel(MacroModel):
             # Ramp source/sink of eq. (1). The mainline flux carried across the
             # interface is the plain q of eq. (2), so the off-ramp share
             # q*beta/(1-beta) is removed here rather than folded into edge_flow.
-            if p.r != 0.0:
-                ac.mass += dt * p.r
-            if p.beta != 0.0:
-                ac.mass -= dt * (rho * v) * (p.beta / (1.0 - p.beta))
+            # r and beta are time-varying where a schedule is given (r_{t,x},
+            # beta_{t,x}), evaluated at time t like the rest of the step.
+            r, beta = self.ramp_terms(ac, p, float(simulation.current_time))
+            if r != 0.0:
+                ac.mass += dt * r
+            if beta != 0.0:
+                ac.mass -= dt * (rho * v) * (beta / (1.0 - beta))
+            # Before schedules: the constant METANETParams.r / .beta only.
+            # if p.r != 0.0:
+            #     ac.mass += dt * p.r
+            # if p.beta != 0.0:
+            #     ac.mass -= dt * (rho * v) * (p.beta / (1.0 - p.beta))
             if ac.mass < 0.0:
                 ac.mass = 0.0
+
+    def ramp_terms(self, ac: "ActiveCell", p: METANETParams, t: float) -> Tuple[float, float]:
+        """(r, beta) for this cell at time t: its schedule entry where it has one,
+        else the constant METANETParams.r / .beta."""
+        key = ac.base_segments[0][0] if ac.base_segments else None
+        r, beta = p.r, p.beta
+        if key in self.onramp_flow_schedule or key in self.offramp_split_schedule:
+            k = int(math.floor((t - self.schedule_origin) / self.schedule_step + 1e-9))
+            if key in self.onramp_flow_schedule:
+                seq = self.onramp_flow_schedule[key]
+                r = float(seq[min(max(k, 0), len(seq) - 1)])
+            if key in self.offramp_split_schedule:
+                seq = self.offramp_split_schedule[key]
+                beta = float(seq[min(max(k, 0), len(seq) - 1)])
+        return r, beta
 
     @staticmethod
     def _neighbour(cells: Dict[str, "ActiveCell"], ids: List[str]) -> Optional["ActiveCell"]:
@@ -2188,6 +2859,9 @@ class Simulation:
         self.min_cell_length = float(min_cell_length) if min_cell_length is not None else 1.0
 
         self.masking_cells: Dict[str, ArbitraryMaskingCell] = {}
+        # Ramp ports of micro domains, keyed by ramp road id (see MaskPort).
+        # Registered and removed by whoever owns the masks, like masking_cells.
+        self.mask_ports: Dict[str, MaskPort] = {}
         self._step_callbacks: Dict[str, Any] = {}
         self._prestep_callbacks: Dict[str, Any] = {}
         self._poststep_callbacks: Dict[str, Any] = {}
@@ -2301,6 +2975,7 @@ class Simulation:
                 network=self.network,
                 masks=self.masking_cells,
                 min_cell_length=self.min_cell_length,
+                ports=self.mask_ports,
             )
             active = builder.build()
             if not self.masking_cells:
@@ -2334,6 +3009,76 @@ class Simulation:
 
         return demand_map, supply_map
 
+    def _diverge_edge_demands(
+        self, active: ActiveNetwork, demand_map: Dict[str, float]
+    ) -> Dict[Tuple[str, str], float]:
+        """Per-edge demand where normal cells feed an off-ramp that has an
+        exit_probability beta.
+
+        The ramp should take beta times the mainline's cross-section demand at
+        the gore (all lanes), E = beta * X. Feeders whose only successors are
+        that ramp (an auxiliary lane ending in it) send it all their demand,
+        whatever beta says: their share is set upstream, by
+        MandatoryLaneChange. Feeders that also continue on the mainline (a lane
+        that splits) supply the rest, max(0, E - sum of those), in proportion
+        to their demand and never more than it; the remainder goes to their
+        other successors in equal parts.
+
+        Edges not returned keep the equal split. Ramps without exit_probability
+        (and networks that predate it) are untouched.
+        """
+        out: Dict[Tuple[str, str], float] = {}
+        beta_of_road: Dict[str, Optional[float]] = {}
+
+        def beta(road_id: str) -> Optional[float]:
+            if road_id not in beta_of_road:
+                road = self.network.roads[road_id]
+                values = [c.exit_probability for c in road.cells.values() if c.exit_probability is not None]
+                beta_of_road[road_id] = values[0] if values else None
+            return beta_of_road[road_id]
+
+        # ramp road -> feeding normal cells (and, for each, its successors)
+        feeders: Dict[str, List[str]] = {}
+        for u, u_cell in active.active_cells.items():
+            if u_cell.kind != "normal":
+                continue
+            for v in u_cell.outflow_neighbors:
+                v_cell = active.active_cells[v]
+                if v_cell.kind != "normal" or v_cell.road_id == u_cell.road_id or beta(v_cell.road_id) is None:
+                    continue
+                lst = feeders.setdefault(v_cell.road_id, [])
+                if u not in lst:
+                    lst.append(u)
+        if not feeders:
+            return out
+
+        for ramp_id, us in feeders.items():
+            b = float(beta(ramp_id))
+            u0 = active.active_cells[us[0]]
+            s_g = u0.end_s
+            x_total = sum(demand_map[c] for c, ac in active.active_cells.items()
+                          if ac.kind == "normal" and ac.road_id == u0.road_id
+                          and ac.start_s < s_g - 1e-6 and ac.end_s >= s_g - 1e-6)
+            target = b * x_total
+            dedicated, splitting = [], []
+            for u in us:
+                others = [v for v in active.active_cells[u].outflow_neighbors
+                          if active.active_cells[v].road_id != ramp_id]
+                (splitting if others else dedicated).append(u)
+            remaining = max(0.0, target - sum(demand_map[u] for u in dedicated))
+            split_total = sum(demand_map[u] for u in splitting)
+            for u in splitting:
+                d_u = demand_map[u]
+                alloc = 0.0 if split_total <= 1e-12 else min(d_u, remaining * d_u / split_total)
+                succ = active.active_cells[u].outflow_neighbors
+                to_ramp = [v for v in succ if active.active_cells[v].road_id == ramp_id]
+                others = [v for v in succ if active.active_cells[v].road_id != ramp_id]
+                for v in to_ramp:
+                    out[(u, v)] = alloc / len(to_ramp)
+                for v in others:
+                    out[(u, v)] = (d_u - alloc) / len(others)
+        return out
+
     def _compute_active_edge_flows(
         self, active: ActiveNetwork
     ) -> Tuple[Dict[Tuple[str, str], float], Dict[str, float], Dict[str, float]]:
@@ -2341,6 +3086,9 @@ class Simulation:
 
         edge_flow: Dict[Tuple[str, str], float] = {}
         mask_flow: Dict[Tuple[str, str], float] = {}
+        # Demand per edge at off-ramp diverges (ramps with exit_probability);
+        # every other edge keeps the equal split below.
+        diverge_demand = self._diverge_edge_demands(active, demand_map)
 
         active_ids = active.ordered_ids()
         for u in active_ids:
@@ -2355,6 +3103,17 @@ class Simulation:
 
             for v in succ:
                 v_cell = active.active_cells[v]
+                port_id = active.port_links.get((u, v))
+                if port_id is not None:
+                    # Ramp <-> micro domain through a fixed port (lab frame).
+                    port = self.mask_ports[port_id]
+                    if u_cell.kind == "normal":
+                        edge_flow[(u, v)] = port.merge_flux(per_out_demand, self.current_time, self.time_resolution)
+                    else:
+                        preds = list(v_cell.inflow_neighbors)
+                        edge_flow[(u, v)] = port.diverge_flux(supply_map[v] / float(max(len(preds), 1)),
+                                                              self.current_time, self.time_resolution)
+                    continue
                 if v_cell.kind == "mask":
                     # Normal → mask: rear boundary flux determined by mask's Riemann solver
                     mask = self.masking_cells[v_cell.mask_id]
@@ -2373,8 +3132,15 @@ class Simulation:
                 else:
                     # Normal → normal: standard Godunov supply/demand
                     preds = list(v_cell.inflow_neighbors)
-                    per_in_supply = supply_map[v] if not preds else supply_map[v] / float(len(preds))
-                    edge_flow[(u, v)] = min(per_out_demand, per_in_supply)
+                    # Each predecessor may use the receiving cell's full supply; the inflow
+                    # capping below scales them back in proportion to demand when they
+                    # exceed it. The equal split wasted the share of a predecessor with no
+                    # demand (an emptied ending lane), halving the merge's capacity.
+                    per_in_supply = supply_map[v]
+                    # per_in_supply = supply_map[v] if not preds else supply_map[v] / float(len(preds))
+                    edge_flow[(u, v)] = min(diverge_demand.get((u, v), per_out_demand), per_in_supply)
+                    # Before off-ramp exit probabilities: every successor got an equal share.
+                    # edge_flow[(u, v)] = min(per_out_demand, per_in_supply)
 
         # Index edges by their target and source cell once, so the capping loops
         # below are O(edges) instead of rescanning all of edge_flow per cell.
@@ -2471,6 +3237,14 @@ class Simulation:
         rear_flow = np.zeros(len(active_ids), dtype=np.float64)
         front_flow = np.zeros(len(active_ids), dtype=np.float64)
         for (u, v), q in edge_flow.items():
+            if (u, v) in active.port_links:
+                # A port's flow is booked by the port (against the micro side), not
+                # by the mask's rear/front faces, so only the macro end takes it here.
+                if active.active_cells[u].kind != "mask":
+                    front_flow[index_of[u]] -= q
+                if active.active_cells[v].kind != "mask":
+                    rear_flow[index_of[v]] += q
+                continue
             front_flow[index_of[u]] -= q
             rear_flow[index_of[v]] += q
 
@@ -3627,12 +4401,23 @@ class I24MicroMask(ArbitraryMaskingCell):
         rear_flux_memory: float,
         front_flux_memory: float,
         rear_flux_total: float = 0.0,
-        front_flux_total: float = 0.0
+        front_flux_total: float = 0.0,
+        group_id: Optional[str] = None,
+        segment: Optional[MaskedSegmentRef] = None,
     ):
+        # `segment` overrides the default [middle - margin, middle + margin] for a
+        # lane that covers only part of the window (an auxiliary lane starting or
+        # ending inside the bubble, its pinned ends flagged). Vehicle positions
+        # stay relative to the WINDOW's rear (middle_s - margin_s) either way, so
+        # the rear/front faces, which only exist where the segment reaches the
+        # window edge, read the same vehicles they always did.
+        if segment is None:
+            segment = MaskedSegmentRef(road_id, lane, middle_s - margin_s, middle_s + margin_s)
         super().__init__(
             mask_id=mask_id,
             network=network,
-            segments=[MaskedSegmentRef(road_id, lane, middle_s - margin_s, middle_s + margin_s)],
+            segments=[segment],
+            group_id=group_id,
         )
         self.road_id = road_id
         self.lane = lane
@@ -3654,6 +4439,20 @@ class I24MicroMask(ArbitraryMaskingCell):
     @property
     def mass(self):
         return float(len(self.vehicles))
+
+    def absorb_macro_mass(self, mass: float, side: str) -> None:
+        """Take over macro mass the mesh folded into this mask (a normal piece too
+        short to stand alone, e.g. between the bubble and a road or lane end).
+        Booked like flux through that face: owed vehicles the coupler spawns
+        there, so the mass is neither lost nor counted twice."""
+        if side == "front":
+            self.front_flux_memory -= mass
+            self.front_flux_total -= mass
+        elif side == "rear":
+            self.rear_flux_memory += mass
+            self.rear_flux_total += mass
+        else:
+            raise ValueError(f"side must be 'front' or 'rear', got {side!r}")
 
     def get_rear_vehicle(self):
         vehicle = None
