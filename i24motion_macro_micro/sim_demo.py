@@ -617,6 +617,13 @@ def run_demo_metanet_full():
     run_app(sim, rotation_deg=180.0 - heading_deg)
 
 
+# The per-lane demos read the day's own stage-11 result (metanet_lanes_core.day_metanet_result:
+# simulation_dataset_full/<year>/<day>_dc/metanet_lanes_road<R>.json, made by metanet_calibration.sh).
+# Until it exists, 2026-12-02 road 2 falls back to cb114, the 12-02-only fit stage 11 reproduces.
+CB114_ROAD2 = ("run_data/lanes_eq5_noshared_road2_lr0.01_it30000_live_rampmainline_exitml_bptt15_block4_codebounds114/"
+               "checkpoints/road2/best.json")
+
+
 def run_demo_metanet_lanes_full():
     """Per-lane network METANET on the full corridor, as calibrated.
 
@@ -643,8 +650,10 @@ def run_demo_metanet_lanes_full():
     # latest.json works too.
     # result_file = ("run_data/lanes_eq5_1130_opt_curr3/"
     #                "checkpoints/road2/best.json")
-    result_file = ("run_data/lanes_eq5_noshared_road2_lr0.01_it30000_live_rampmainline_exitml_bptt15_block4_codebounds114/"
-                   "checkpoints/road2/best.json")
+    # result_file = ("run_data/lanes_eq5_noshared_road2_lr0.01_it30000_live_rampmainline_exitml_bptt15_block4_codebounds114/"
+    #                "checkpoints/road2/best.json")
+    import metanet_lanes_core
+    result_file = metanet_lanes_core.day_metanet_result(day, road, fallback=CB114_ROAD2 if road == "2" else None)
     # Match the calibration: origin queues, and 06:20-09:50 (the recording ramps up
     # over 06:00-06:16, so a run from 06:00 starts from a falsely empty road).
     # origin_queue, offset_s, hours = True, 1200.0, 3.5
@@ -725,10 +734,12 @@ def run_demo_sumo_metanet_lanes_full():
     #     "2": "run_data/lanes_eq5_1130_opt_curr3/checkpoints/road2/best.json",
     # }
     # Live days: road 2 only (no per-lane road-1 fit on the live days)
-    result_files = {
-        "2": ("run_data/lanes_eq5_noshared_road2_lr0.01_it30000_live_rampmainline_exitml_bptt15_block4_codebounds114/"
-              "checkpoints/road2/best.json"),
-    }
+    # result_files = {
+    #     "2": ("run_data/lanes_eq5_noshared_road2_lr0.01_it30000_live_rampmainline_exitml_bptt15_block4_codebounds114/"
+    #           "checkpoints/road2/best.json"),
+    # }
+    import metanet_lanes_core
+    result_files = {"2": metanet_lanes_core.day_metanet_result(day, "2", fallback=CB114_ROAD2)}
     roads = sorted(result_files)
     # 07:00 (as run_demo_sumo_full), two hours; origin queues as calibrated.
     # origin_queue, offset_s, hours = True, 3600.0, 2.0

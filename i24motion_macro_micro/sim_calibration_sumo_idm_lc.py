@@ -725,6 +725,9 @@ def main() -> None:
     p.add_argument("--metanet-road2-per-day", default=None,
                    help="instead of --metanet-road2: each day's own per-lane result, a glob pattern with {day} "
                         "and/or {mmdd}, e.g. 'run_data/lanes_eq5_{mmdd}_opt_curr3/lanes_joint_{day}_road2_*.json'")
+    p.add_argument("--metanet-road2-from-dataset", action="store_true",
+                   help="instead of --metanet-road2: each day's own stage-11 result in its _dc dataset "
+                        "(metanet_lanes_core.day_metanet_result; ./metanet_calibration.sh makes them)")
     p.add_argument("--evaluate", default=None, help="score this parameter JSON on every sample and exit")
     p.add_argument("--output-dir", default=os.path.join(HERE, "run_data", "sumo_idm_lc_calibration"))
     p.add_argument("--classes", action="store_true",
@@ -789,8 +792,17 @@ def main() -> None:
     os.makedirs(args.output_dir, exist_ok=True)
     weights = dict(zip(("ds", "tp", "lc", "sv"), args.weights))
     # metanet = {"2": args.metanet_road2}
-    metanet = (per_day_metanet(args.metanet_road2_per_day, args.days) if args.metanet_road2_per_day
-               else {"2": args.metanet_road2})
+    # metanet = (per_day_metanet(args.metanet_road2_per_day, args.days) if args.metanet_road2_per_day
+    #            else {"2": args.metanet_road2})
+    if args.metanet_road2_per_day and args.metanet_road2_from_dataset:
+        raise SystemExit("--metanet-road2-per-day and --metanet-road2-from-dataset are alternatives")
+    if args.metanet_road2_from_dataset:
+        import metanet_lanes_core
+        metanet = {d: {"2": os.path.relpath(metanet_lanes_core.day_metanet_result(d, "2"), HERE)} for d in args.days}
+    elif args.metanet_road2_per_day:
+        metanet = per_day_metanet(args.metanet_road2_per_day, args.days)
+    else:
+        metanet = {"2": args.metanet_road2}
     print("METANET per-lane results (bubble receiving capacity): " + json.dumps(metanet), flush=True)
     all_samples = [(d, o) for d in args.days for o in PERIOD_OFFSETS]
     # ctx = mp.get_context("spawn")

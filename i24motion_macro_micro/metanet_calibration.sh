@@ -21,6 +21,7 @@
 set -e
 cd /workspaces/i24motion_macro_micro
 
+CORES=5
 ROADS=${ROADS:-2}
 YEAR_DIR=config_full/2026
 LOG_DIR=run_data/metanet_calibration
@@ -41,7 +42,7 @@ for DAY in $DAYS; do
         echo "$CONFIG missing (run the macro_corrected stage of ${CONFIG%_dc.json}.json first)" >&2
         exit 1
     fi
-    CMD="python3.12 -u simulation_dataset_full.py build --configs $CONFIG --stages metanet_lanes --metanet-roads $ROADS $EXTRA"
+    CMD="python3.12 -u simulation_dataset_full.py build --configs $CONFIG --stages metanet_lanes --workers $CORES --metanet-roads $ROADS $EXTRA"
     if [ -n "$DRY_RUN" ]; then
         echo "$CMD >> $LOG_DIR/$DAY.log 2>&1 &"
         continue

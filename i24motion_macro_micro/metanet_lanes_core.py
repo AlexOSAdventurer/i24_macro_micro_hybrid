@@ -81,6 +81,41 @@ def day_config_path(day: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# The per-day calibration results (simulation_dataset_full.py stage 11, metanet_calibration.sh)
+# --------------------------------------------------------------------------- #
+METANET_LANES_RESULT = "metanet_lanes_road{road}.json"   # as simulation_dataset_full.METANET_LANES_RESULT
+
+
+def day_metanet_result(day: str, road="2", fallback: Optional[str] = None) -> str:
+    """The day's own per-lane METANET result for ``road``, as stage 11 stores it:
+    <dataset of the day's density-corrected config>/metanet_lanes_road<R>.json. ``day`` with or
+    without the _dc suffix (stage 11 only calibrates _dc days). The file is in the result format
+    every reader takes (best.json's): metanet_lanes_full.per_lane_params_from_result, the SUMO
+    couplers' result files, the evaluator's --results.
+
+    If the day has no result yet: ``fallback`` (a result path, said so on stdout) when given, else
+    SystemExit naming the command that makes it."""
+    dc = day if day.endswith("_dc") else f"{day}_dc"
+    try:
+        cfg_path = day_config_path(dc)
+    except SystemExit:
+        cfg_path = None
+    path = None
+    if cfg_path is not None:
+        with open(cfg_path) as f:
+            dataset = json.load(f)["storage_locations"]["simulation_dataset"]
+        path = os.path.join(HERE, dataset, METANET_LANES_RESULT.format(road=road))
+        if os.path.exists(path):
+            return path
+    where = path or f"(no {dc} config: run the macro_corrected stage of {day[:10]} first)"
+    if fallback is not None:
+        print(f"day_metanet_result: no stage-11 result for {dc} road {road} {where}; using {fallback}", flush=True)
+        return fallback
+    raise SystemExit(f"day_metanet_result: no stage-11 result for {dc} road {road}: {where}. "
+                     f"Make it with ./metanet_calibration.sh {dc}" + (f" (ROADS={road})" if str(road) != "2" else ""))
+
+
+# --------------------------------------------------------------------------- #
 # From sim_calibration_metanet_network_full_forward.py: wave diagnostics (report only)
 # --------------------------------------------------------------------------- #
 WAVE_TREND_S = 600.0       # detrending window: speed minus its 10-minute moving average

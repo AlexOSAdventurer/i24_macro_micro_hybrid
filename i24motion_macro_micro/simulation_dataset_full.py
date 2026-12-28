@@ -205,6 +205,7 @@ METANET_LANES_FLAGS = ["--offset", "3300", "--hours", "2.5", "--origin-queue", "
                        "--block-cells", "1", "--backend", "jax", "--threads", "1"]
 METANET_LANES_DIR = "metanet_lanes"                          # the calibrator's run folder inside the dataset
 METANET_LANES_RESULT = "metanet_lanes_road{road}.json"       # the final parameters (checkpoints/road<R>/best.json)
+#   (read back by metanet_lanes_core.day_metanet_result, which repeats this name: keep the two equal)
 METANET_LANES_SIDECAR = "metanet_lanes_road{road}_meta.json"  # how they were made
 # After each fit the stage runs the evaluator on the result (free run over the calibration window, as calibrated:
 # origin queues and ramp demand from the result) for the day itself and every other density-corrected day next
@@ -1444,7 +1445,7 @@ class I24SimulationDataFull:
         return out_cfg
 
     # ---------------- 11. per-lane METANET calibration of the day ---------------- #
-    def calibrate_metanet_lanes(self, roads: List[str], recalibrate: bool = False) -> None:
+    def calibrate_metanet_lanes(self, roads: List[str], recalibrate: bool = False, workers: int = 1) -> None:
         """The day's own per-lane METANET calibration (sim_calibration_metanet_lanes_full_forward.py with
         METANET_LANES_FLAGS, this day only), stored in its density-corrected dataset: the run in
         <dataset>_dc/metanet_lanes/ and the final parameters (the run's checkpoints/road<R>/best.json) as
@@ -1460,7 +1461,7 @@ class I24SimulationDataFull:
                 raise SystemExit(f"metanet_lanes: {dc} missing; run the macro_corrected stage of "
                                  f"{self.config_path} first")
             print(f"metanet_lanes: {os.path.basename(self.config_path)} -> {os.path.basename(dc)}", flush=True)
-            return I24SimulationDataFull(dc).calibrate_metanet_lanes(roads, recalibrate)
+            return I24SimulationDataFull(dc).calibrate_metanet_lanes(roads, recalibrate, workers)
         day = os.path.splitext(os.path.basename(self.config_path))[0]       # e.g. 2026-12-02_dc
         # the calibrator finds its days as config_full/<day>.json or config_full/<year>/<day>.json
         expect = [os.path.join(DEFAULT_CONFIG_FULL, f"{day}.json"), os.path.join(DEFAULT_CONFIG_FULL, day[:4], f"{day}.json")]
@@ -1483,7 +1484,7 @@ class I24SimulationDataFull:
             os.makedirs(run_dir, exist_ok=True)
             log = os.path.join(run_dir, f"road{road}.log")
             cmd = [sys.executable, "-u", METANET_LANES_CALIBRATOR, "--days", day, "--roads", str(road),
-                   *METANET_LANES_FLAGS, "--output-dir", run_dir]
+                   *METANET_LANES_FLAGS, "--day-parallel", str(workers), "--output-dir", run_dir]
             print(f"metanet_lanes: {day} road {road} -> {log} (cb114's recipe, hours)", flush=True)
             t0 = time.time()
             with open(log, "w") as h:
@@ -1596,7 +1597,7 @@ class I24SimulationDataFull:
                                      "(density_correction_full.py estimate)")
                 self.create_density_corrected_dataset(correction, exit_method)
             elif stage == "metanet_lanes":
-                self.calibrate_metanet_lanes(metanet_roads or ["2"], recalibrate)
+                self.calibrate_metanet_lanes(metanet_roads or ["2"], recalibrate, workers=workers)
             else:
                 raise ValueError(f"unknown stage {stage}")
 
@@ -1617,7 +1618,7 @@ def main():
     b.add_argument("--stages", nargs="+", default=STAGES, choices=STAGES + OPTIONAL_STAGES)
     b.add_argument("--correction", default=None,
                    help="macro_corrected stage: density correction table (density_correction_full.py estimate)")
-    b.add_argument("--workers", type=int, default=2, help="preprocessing processes")
+    b.add_argument("--workers", type=int, default=5, help="preprocessing/calibrating subprocesses")
     b.add_argument("--limit-records", type=int, default=None, help="testing: only the first N trajectories")
     b.add_argument("--redownload", action="store_true",
                    help="download stage: fetch the day again even if its trajectories.parquet exists")
