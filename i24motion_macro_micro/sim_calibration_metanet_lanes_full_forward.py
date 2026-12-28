@@ -257,21 +257,8 @@ class LaneTopology:
             XM[k, self.loss_idx[station_of[self.loss_idx] == s]] = 1.0
         self.xsec_M = XM                         # [X, C] lanes of each scored cross-section
         self.xsec_m = float(np.mean(self.L[self.loss_idx])) * 1000.0     # station spacing, m (100)
-        # --- smoothness pairs: consecutive scored cells of the same lane (one station apart) ---
-        sm_a, sm_b = [], []
-        scored = set(self.loss_idx.tolist())
-        for i in self.loss_idx:
-            for j in succs[int(i)]:
-                if (j in scored and cells[j].lane == cells[i].lane and cells[j].road_id == road
-                        and station_of[j] == station_of[i] + 1):
-                    sm_a.append(int(i))
-                    sm_b.append(int(j))
-        self.sm_a, self.sm_b = np.array(sm_a, int), np.array(sm_b, int)
-        # three consecutive scored cells of a lane (for the grid-scale roughness penalty)
-        nxt = dict(zip(sm_a, sm_b))
-        tri = [(i, j, nxt[j]) for i, j in zip(sm_a, sm_b) if j in nxt]
-        self.tri = np.array(tri, int).reshape(-1, 3)
-        self.rough_cells = np.unique(self.tri[:, 1])
+        # (refactor phase 2, 2026-12-28: the smoothness pairs sm_a / sm_b and the roughness triples tri /
+        #  rough_cells went with the smoothness and roughness penalties)
 
 
 # --------------------------------------------------------------------------- #
@@ -361,7 +348,7 @@ def diverge_demands(topo: LaneTopology, q: torch.Tensor, D: torch.Tensor) -> tor
 
 
 def simulate(topo: LaneTopology, wb: dict, p: torch.Tensor, md: torch.Tensor, rate: torch.Tensor,
-             bptt_steps: Optional[int] = None, return_queue: bool = False, return_shortfall: bool = False):
+             bptt_steps: Optional[int] = None, return_queue: bool = False):
     """rho, v [B, T+1, C] (per-lane veh/km, km/h). ``p`` [C, 7] paper units, ``md``
     the merge delta, ``rate`` [stations] lane-change rates (1/s)."""
     t = topo
@@ -408,7 +395,6 @@ def simulate(topo: LaneTopology, wb: dict, p: torch.Tensor, md: torch.Tensor, ra
     w_up = torch.zeros(B, len(t.sources))
     w_on = torch.zeros(B, len(t.onramps))
     rhos, vs, ws = [rho], [v], [torch.cat([w_up, w_on], 1)]
-    sfs = []
     for k in range(T):
         if bptt_steps and k > 0 and k % bptt_steps == 0:
             rho, v, w_up, w_on = rho.detach(), v.detach(), w_up.detach(), w_on.detach()
@@ -416,19 +402,6 @@ def simulate(topo: LaneTopology, wb: dict, p: torch.Tensor, md: torch.Tensor, ra
         rho = rho.index_copy(1, bnd, wb["rho"][:, k, bnd])
         v = v.index_copy(1, bnd, wb["v"][:, k, bnd])
         S = cap * torch.clamp((rmax - rho) / gap_c, 0.0, 1.0)                     # receiving flow, veh/h
-        if return_shortfall:
-            # entry shortfall (veh/h): this step's NEW demand the first cell's supply cannot take,
-            # max(0, demand - supply) -- what makes the origin queue grow. No queue in it: with
-            # the (detached) queue added as queue/dt, 500 waiting vehicles read as 900,000 veh/h
-            # and the term became a queue-length penalty no single step's supply could answer
-            # (first version, never run). The gradient reaches only this step's supply.
-            d_up_ = rho[:, srcs] * torch.clamp(v[:, srcs], min=0.1)
-            # off_up = d_up_ + (w_up.detach() / dh if t.origin_queue else 0.0)
-            # off_on = wb["ramp_q"][:, k] + (w_on.detach() / dh if t.origin_queue else 0.0)
-            off_up = d_up_
-            off_on = wb["ramp_q"][:, k]
-            sfs.append(torch.cat([torch.clamp(off_up - S[:, succ_of_src], min=0.0),
-                                  torch.clamp(off_on - S[:, on], min=0.0)], 1))
         if t.origin_queue:
             v0 = torch.clamp(v[:, srcs], min=0.1)
             d_up = rho[:, srcs] * v0
@@ -507,47 +480,29 @@ def simulate(topo: LaneTopology, wb: dict, p: torch.Tensor, md: torch.Tensor, ra
         vs.append(v)
         if return_queue:
             ws.append(torch.cat([w_up, w_on], 1))
-    if return_shortfall:                     # [B, T, sources + on-ramps], veh/h, steps 0..T-1
-        return torch.stack(rhos, 1), torch.stack(vs, 1), torch.stack(sfs, 1)
     if return_queue:
         return torch.stack(rhos, 1), torch.stack(vs, 1), torch.stack(ws, 1)
     return torch.stack(rhos, 1), torch.stack(vs, 1)
 
 
-# --loss: "original" = eq. 5 (squared errors), "wasserstein" = normalized 1-D Wasserstein distances per
-# scored cell over each window's steps, same weights and scales (metanet_lanes_jax.LOSS documents both)
-LOSS_KIND = "original"
-
-
-def wasserstein_1d(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """W1 between the empirical distributions of a and b over dim 1 (steps), per window and cell."""
-    return (torch.sort(a, dim=1).values - torch.sort(b, dim=1).values).abs().mean(1)
-
-
-# def eq5(topo: LaneTopology, wb: dict, rho: torch.Tensor, v: torch.Tensor, scale) -> torch.Tensor:
-def eq5(topo: LaneTopology, wb: dict, rho: torch.Tensor, v: torch.Tensor, scale, kind: str = None) -> torch.Tensor:
-    """The data term: eq. 5 or its Wasserstein form (kind None = --loss)."""
-    kind = LOSS_KIND if kind is None else kind
+# (refactor phase 2, 2026-12-28: --loss wasserstein and wasserstein_1d removed; eq. 5 is the only loss)
+def eq5(topo: LaneTopology, wb: dict, rho: torch.Tensor, v: torch.Tensor, scale) -> torch.Tensor:
+    """The data term, eq. 5."""
     vmax, rmax, qmax = scale
     li = torch.tensor(topo.loss_idx, dtype=torch.long)
     r, vv = rho[:, 1:, li], v[:, 1:, li]
     ro, vo = wb["rho"][:, 1:, li], wb["v"][:, 1:, li]
     W = core.WEIGHTS
-    if kind == "wasserstein":
-        return (W["v"] * wasserstein_1d(vv, vo) / vmax + W["rho"] * wasserstein_1d(r, ro) / rmax
-                + W["q"] * wasserstein_1d(r * vv, ro * vo) / qmax).mean()
     return (W["v"] * ((vv - vo) / vmax) ** 2 + W["rho"] * ((r - ro) / rmax) ** 2
             + W["q"] * ((r * vv - ro * vo) / qmax) ** 2).mean()
 
 
 # --------------------------------------------------------------------------- #
-# Optional terms: cross-section waves, per-lane smoothness
+# Cross-section speed (report_day's wave statistics)
 # --------------------------------------------------------------------------- #
-# The wave terms are the lane-merged calibrator's (fw.wave_loss, fw.wave_speed_loss,
-# fw.speed_dist_loss -- spectrum + amplitude, 600 m lagged-correlation curves, sorted
-# congested speeds), applied to the CROSS-SECTION speed of each scored station: the
-# flow-weighted speed over its lanes, sum(rho v) / sum(rho). Per lane they would be
-# much noisier, and what the bubble coupling needs is realistic waves across the road.
+# The flow-weighted speed over each scored station's lanes, sum(rho v) / sum(rho). (Refactor phase 2,
+# 2026-12-28: the optional loss terms that used it -- cross-section waves, wave speed, speed
+# distribution, free flow, roughness, smoothness, entry shortfall, and their total_loss -- were removed.)
 XSEC_EPS = 0.1          # veh/km: an empty cross-section takes its lanes' mean speed
 
 
@@ -558,163 +513,6 @@ def xsec_speed(topo: LaneTopology, rho, v):
         M = torch.tensor(M)
     n = M.sum(1)
     return ((rho * v) @ M.T + XSEC_EPS * (v @ M.T) / n) / (rho @ M.T + XSEC_EPS)
-
-
-# Low-pass before the wave terms (fix A, 2026-11-29): the amplitude part of the wave term
-# (std of everything faster than the 10-minute trend) and the speed-distribution term are
-# blind to timescale, so with the simulated waves at half the data's amplitude the
-# optimiser paid for both with grid-scale oscillation (neighbouring 100 m cells
-# alternating every few steps: the vertical streaks in the viewer). A centred moving
-# average over lowpass_s, applied identically to the simulation and the data, removes
-# that reward; for the spectrum and the wave-speed curves the common filter cancels
-# (same attenuation on both sides).
-def lowpass(x, k: int):
-    """Centred moving average over k steps along axis 1 ([B, T, X]; edges replicated); k <= 1: x."""
-    if k <= 1:
-        return x
-    import sim_calibration_metanet_network_full_forward as fw
-    return fw._detrend(x, k)[1]
-
-
-def lowpass_steps(lowpass_s: float, d_s: float) -> int:
-    return int(round(lowpass_s / d_s)) if lowpass_s > 0 else 0
-
-
-# Free-flow counterpart of the wave terms (2026-11-29): the wave / wave-speed /
-# speed-distribution terms only look where the DATA is congested (weighted by its
-# congested share / masked to its congested steps), so waves that keep running after
-# the real jam has cleared cost them nothing -- the held-out runs with wave terms had
-# about twice the error in whichever hour the data cleared. This term looks at the
-# data's free-flowing steps (10-minute trend speed >= fw.CONGESTED_KMH) of each window
-# and cross-section and compares, phase-insensitively as the others:
-#   * the sorted speeds at those steps (fw.speed_dist_loss's form, / SPEED_DIST_SCALE):
-#     a lingering jam puts simulated low speeds where the data has none;
-#   * the RMS of the speed minus its 10-minute trend at those steps, as a
-#     sqrt(ms + 1 (km/h)^2) (finite gradient at 0) difference / WAVE_AMP_SCALE:
-#     waves at a high mean speed;
-# weighted by the free-flow share / numel (as the others by the congested share).
-def free_flow_features(vx: torch.Tensor, d_s: float):
-    """(sorted data speeds at free-flow steps, rest parked [B, T, X], free mask [B, T, X],
-    free share [B, X], data mean squared detrended speed at free steps [B, X]) of the data's
-    cross-section speeds vx [B, T, X]; None if the window is too short."""
-    import sim_calibration_metanet_network_full_forward as fw
-    T = vx.shape[1]
-    k = int(min(fw.WAVE_TREND_S / d_s, T // 2))
-    if k < 3:
-        return None
-    d, trend = fw._detrend(vx, k)
-    f = (trend >= fw.CONGESTED_KMH).to(vx.dtype)
-    srt = torch.sort(torch.where(f > 0, vx, torch.full_like(vx, fw._DIST_FILL)), dim=1).values
-    ms = (f * d ** 2).sum(1) / torch.clamp(f.sum(1), min=1.0)
-    return srt, f, f.mean(1), ms
-
-
-def free_flow_trend_steps(T: int, d_s: float) -> int:
-    import sim_calibration_metanet_network_full_forward as fw
-    return int(min(fw.WAVE_TREND_S / d_s, T // 2))
-
-
-def free_flow_loss(sim_v: torch.Tensor, emp_feat, d_s: float) -> torch.Tensor:
-    import sim_calibration_metanet_network_full_forward as fw
-    if emp_feat is None:
-        return torch.zeros((), dtype=sim_v.dtype)
-    e_srt, f, share, e_ms = emp_feat
-    d, _ = fw._detrend(sim_v, free_flow_trend_steps(sim_v.shape[1], d_s))
-    s_srt = torch.sort(torch.where(f > 0, sim_v, torch.full_like(sim_v, fw._DIST_FILL)), dim=1).values
-    n = torch.clamp(f.sum(1), min=1.0)
-    dist = (((s_srt - e_srt) / fw.SPEED_DIST_SCALE) ** 2).sum(1) / n
-    ms = (f * d ** 2).sum(1) / n
-    amp = ((torch.sqrt(ms + 1.0) - torch.sqrt(e_ms + 1.0)) / fw.WAVE_AMP_SCALE) ** 2
-    return (share / share.numel() * (dist + amp)).sum()
-
-
-def wave_terms_data(topo: LaneTopology, wb: dict, d_s: float, use: dict, lowpass_s: float = 0.0,
-                    rough: bool = False) -> dict:
-    """The data side of the wave terms (and of the roughness penalty) on a window batch
-    (steps 1..T), None per unused term."""
-    import sim_calibration_metanet_network_full_forward as fw
-    # vx = xsec_speed(topo, wb["rho"][:, 1:], wb["v"][:, 1:])
-    vx = lowpass(xsec_speed(topo, wb["rho"][:, 1:], wb["v"][:, 1:]), lowpass_steps(lowpass_s, d_s))
-    gap = fw.wave_pair_gap(topo.xsec_m)
-    return {"wave": fw.wave_features(vx, d_s) if use["wave"] else None,
-            "speed": fw.wave_speed_features(vx, d_s, gap=gap) if use["speed"] else None,
-            "dist": fw.speed_dist_features(vx, d_s) if use["dist"] else None, "gap": gap,
-            "free": free_flow_features(vx, d_s) if use.get("free") else None,
-            "lowpass_k": lowpass_steps(lowpass_s, d_s),
-            "rough": roughness_ms(topo, wb["v"][:, 1:]) if rough else None}
-
-
-# Grid-scale roughness penalty (fix B): mean squared second differences of the per-lane
-# speeds along each lane (three consecutive scored cells) and in time (scored cells),
-# per window, against the same quantities of the data in that window. Only roughness
-# ABOVE the data's is charged -- real wave fronts, which the data has too, are free:
-#   per window  relu(log rms_sim/rms_data)^2  (space)  +  the same in time,
-# averaged over windows.
-def roughness_ms(topo: LaneTopology, v):
-    """(space, time) mean squared second differences [B] of speeds v [B, T, C] (km/h)."""
-    I, J, K = (topo.tri[:, c] for c in range(3))
-    s2 = v[:, :, J] - 0.5 * (v[:, :, I] + v[:, :, K])
-    rc = topo.rough_cells
-    t2 = v[:, 1:-1, rc] - 0.5 * (v[:, :-2, rc] + v[:, 2:, rc])
-    return (s2 ** 2).mean((1, 2)), (t2 ** 2).mean((1, 2))
-
-
-def roughness_penalty(topo: LaneTopology, v: torch.Tensor, emp_rough) -> torch.Tensor:
-    ms, mt = roughness_ms(topo, v)
-    ds, dt = emp_rough
-    es = torch.clamp(0.5 * torch.log((ms + 1e-12) / (ds + 1e-12)), min=0.0)
-    et = torch.clamp(0.5 * torch.log((mt + 1e-12) / (dt + 1e-12)), min=0.0)
-    return (es ** 2 + et ** 2).mean()
-
-
-# Smoothness along each lane: neighbouring scored cells of the same lane (one station
-# apart), every parameter as a fraction of its bounds, through the lane-merged
-# calibrator's Charbonnier (fw.SMOOTH_EPS), as variation per fw.SMOOTH_REF_M (200 m) of
-# road. Nothing across lanes. The lane-change rate counts as one more parameter of a
-# station: neighbouring stations' rates, weighted 1 against the cells' 7 parameters.
-def smoothness_penalty(topo: LaneTopology, lp: "LaneParams", p: torch.Tensor, rate: torch.Tensor) -> torch.Tensor:
-    import sim_calibration_metanet_network_full_forward as fw
-    a, b = torch.tensor(topo.sm_a, dtype=torch.long), torch.tensor(topo.sm_b, dtype=torch.long)
-    frac = (p - lp.lo) / (lp.hi - lp.lo)
-    d = frac[b] - frac[a]
-    cell = (torch.sqrt(d ** 2 + fw.SMOOTH_EPS ** 2) - fw.SMOOTH_EPS).mean()
-    fr = (rate - RATE_BOUNDS[0]) / (RATE_BOUNDS[1] - RATE_BOUNDS[0])
-    dr = fr[1:] - fr[:-1]
-    rt = (torch.sqrt(dr ** 2 + fw.SMOOTH_EPS ** 2) - fw.SMOOTH_EPS).mean()
-    return (7.0 * cell + rt) / 8.0 * (fw.SMOOTH_REF_M / topo.xsec_m)
-
-
-# Entry shortfall (2026-11-30): 10-17% of the upstream demand never entered (entrance
-# capacity at or below the median demand, rho_max at its bound); eq. 5 only feels that
-# as slightly light lanes. Penalty: mean over steps and entrances (upstream lanes, then
-# on-ramps) of (shortfall / ENTRY_SCALE_VEH_H)^2, shortfall from simulate(return_shortfall).
-ENTRY_SCALE_VEH_H = 500.0      # as the lane-merged calibrator's entry penalty
-
-
-def entry_penalty(sf: torch.Tensor) -> torch.Tensor:
-    return ((sf / ENTRY_SCALE_VEH_H) ** 2).mean()
-
-
-def total_loss(topo, lp, wb, rho, v, p, rate, scale, weights: dict, emp: dict, d_s: float, sf=None):
-    """(total, parts) with parts = [eq5, wave, wave speed, speed dist, smooth, rough, free], unweighted."""
-    import sim_calibration_metanet_network_full_forward as fw
-    base = eq5(topo, wb, rho, v, scale)
-    z = torch.zeros((), dtype=DT)
-    # vx = xsec_speed(topo, rho[:, 1:], v[:, 1:]) if any(...) else None
-    vx = (lowpass(xsec_speed(topo, rho[:, 1:], v[:, 1:]), emp.get("lowpass_k", 0))
-          if any(emp.get(k) is not None for k in ("wave", "speed", "dist", "free")) else None)
-    wv = fw.wave_loss(vx, emp["wave"], d_s) if emp["wave"] is not None else z
-    ws = fw.wave_speed_loss(vx, emp["speed"], d_s, emp["gap"]) if emp["speed"] is not None else z
-    wd = fw.speed_dist_loss(vx, emp["dist"]) if emp["dist"] is not None else z
-    sm = smoothness_penalty(topo, lp, p, rate) if weights["smooth"] > 0 else z
-    rg = roughness_penalty(topo, v[:, 1:], emp["rough"]) if emp.get("rough") is not None else z
-    ff = free_flow_loss(vx, emp["free"], d_s) if emp.get("free") is not None else z
-    en = entry_penalty(sf) if sf is not None else z
-    tot = (base + weights["wave"] * wv + weights["speed"] * ws + weights["dist"] * wd + weights["smooth"] * sm
-           + weights.get("rough", 0.0) * rg + weights.get("free", 0.0) * ff + weights.get("entry", 0.0) * en)
-    # return tot, [base, wv, ws, wd, sm, rg]
-    # return tot, [base, wv, ws, wd, sm, rg, ff]
-    return tot, [base, wv, ws, wd, sm, rg, ff, en]
 
 
 # --------------------------------------------------------------------------- #
@@ -956,179 +754,57 @@ def fit(topo, lp, days, args, raw0, md0, rate0, label, checkpoint=None):
              max(float((d.rho * d.v)[1:, li].max()) for d in days))
     bptt = int(round(args.bptt_minutes * 60.0 / topo.d_s)) if args.bptt_minutes > 0 else None
     history = []
-    weights = dict(wave=args.wave_weight, speed=args.wave_speed_weight, dist=args.speed_dist_weight,
-                   smooth=args.smooth_weight, rough=args.rough_weight, free=args.wave_free_weight,
-                   entry=args.entry_weight)
-    use_entry = weights["entry"] > 0
-    shoot = int(round(args.shooting_minutes * 60.0 / topo.d_s)) if args.shooting_minutes > 0 else None
-    if shoot and args.backend != "jax":
-        raise SystemExit("--shooting-minutes needs --backend jax")
-    if shoot and any(weights[k] > 0 for k in ("wave", "speed", "dist", "free", "rough")):
-        raise SystemExit("--shooting-minutes supports eq. 5 (+ smooth, entry) only: the wave / free-flow / "
-                         "roughness terms need whole windows")
+    # (refactor phase 2, 2026-12-28: the optional loss terms -- --wave-weight, --wave-speed-weight,
+    #  --speed-dist-weight, --smooth-weight, --rough-weight, --wave-free-weight, --entry-weight -- and
+    #  multiple shooting (--shooting-minutes) were removed; the loss is eq. 5 on both backends)
     for si, minutes in enumerate(args.window_minutes):
         wins, W = windows_of(days, minutes)
         t_start = time.time()
-        # wave terms only in stages whose windows resolve 1-20 minute waves (as the lane-merged fit)
-        long_enough = minutes >= args.wave_min_window
-        # use = {k: weights[k] > 0 and long_enough for k in ("wave", "speed", "dist")}
-        use = {k: weights[k] > 0 and long_enough for k in ("wave", "speed", "dist", "free")}
-        # emp = wave_terms_data(topo, batch(wins), topo.d_s, use)
-        emp = wave_terms_data(topo, batch(wins), topo.d_s, use, lowpass_s=args.wave_lowpass_s,
-                              rough=weights["rough"] > 0)
-        # extra = any(use.values()) or weights["smooth"] > 0
-        extra = any(use.values()) or weights["smooth"] > 0 or weights["rough"] > 0 or use_entry
         if args.backend == "jax":
             import metanet_lanes_jax as mlj
-            mlj.LOSS = LOSS_KIND                      # --loss (read by make_loss)
             wb_np = {k: np.stack([w[k] for w in wins]) for k in ("rho", "v", "ramp_q", "ramp_v")}
-            # jval, jvg = mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
-            #                           RATE_BOUNDS, MD_BOUNDS, bptt_steps=bptt)
-            terms = mlj.lane_terms(topo, lp, weights, emp, topo.d_s) if extra else None
-            # jval, jvg, jparts = mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
-            #                                   RATE_BOUNDS, MD_BOUNDS, bptt_steps=bptt, terms=terms,
-            #                                   return_parts=True)
-            ms_on = bool(shoot) and W % shoot == 0 and W // shoot >= 2
-            if shoot and not ms_on:
-                print(f"{label} stage {minutes:g} min: shooting segment {args.shooting_minutes:g} min "
-                      f"{'does not divide' if W % shoot else 'is the whole'} window -> single shooting", flush=True)
-            # mk = mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
-            #                    RATE_BOUNDS, MD_BOUNDS, bptt_steps=bptt, terms=terms,
-            #                    return_parts=True, return_states=ms_on)
-            # jval, jvg, jparts = mk[:3]
-            # if args.day_parallel > 1 and not ms_on:
             if args.day_parallel > 1:
                 # --day-parallel: the window batch split into shards (one per day when it equals the
                 # number of days) run at the same time on separate XLA CPU devices, losses / gradients
                 # combined exactly (mlj.make_loss_parallel)
-                mk = mlj.make_loss_parallel(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
-                                            RATE_BOUNDS, MD_BOUNDS, args.day_parallel, bptt_steps=bptt, terms=terms)
-                if ms_on:
-                    # (2026-12-18) multiple shooting is day-parallel too (the true eq. 5 here, the shooting
-                    # loss in mlj.make_loss_parallel_shoot below); the free-run states for the shooting
-                    # start values come from a single-device make_loss, used once (jit compiles on first call)
-                    mk = mk + (mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
-                                             RATE_BOUNDS, MD_BOUNDS, terms=terms, return_parts=True,
-                                             return_states=True)[3],)
+                jval, jvg = mlj.make_loss_parallel(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS,
+                                                   core.WEIGHTS, RATE_BOUNDS, MD_BOUNDS, args.day_parallel,
+                                                   bptt_steps=bptt)
             else:
-                mk = mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
-                                   RATE_BOUNDS, MD_BOUNDS, bptt_steps=bptt, terms=terms,
-                                   return_parts=True, return_states=ms_on)
-            jval, jvg, jparts = mk[:3]
-            shoot_x = []
-            if ms_on:
-                # multiple shooting (mlj.make_loss(shoot_steps)): the shooting states join Adam's
-                # variables; best / early stop / checkpoints follow the TRUE single-shooting eq. 5
-                # ms = mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
-                #                    RATE_BOUNDS, MD_BOUNDS, terms=terms, shoot_steps=shoot)
-                if args.day_parallel > 1:
-                    ms = mlj.make_loss_parallel_shoot(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS,
-                                                      core.WEIGHTS, RATE_BOUNDS, MD_BOUNDS, args.day_parallel, shoot,
-                                                      terms=terms)
-                else:
-                    ms = mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
-                                       RATE_BOUNDS, MD_BOUNDS, terms=terms, shoot_steps=shoot)
-                N = ms["N"]
-                idx = np.arange(1, N) * shoot                      # segment start times
-                rr, vv_, wu, wo = (np.asarray(a) for a in mk[3](*(x.detach().numpy() for x in params)))
-                if args.shooting_init == "sim":
-                    r0, v0 = rr[:, idx - 1], vv_[:, idx - 1]       # states index k = time k+1
-                else:
-                    r0, v0 = wb_np["rho"][:, idx], wb_np["v"][:, idx]
-                qs = mlj.SHOOT_QUEUE_SCALE
-                shoot_x = [torch.tensor(np.asarray(a, dtype=np.float64)).requires_grad_(True)
-                           for a in (r0 / scale[1], v0 / scale[0], wu[:, idx - 1] / qs, wo[:, idx - 1] / qs)]
-                mu0, mu1 = (args.continuity_weight + args.continuity_weight)[:2] if len(args.continuity_weight) == 1 \
-                    else args.continuity_weight[:2]
-                mu = {"now": float(mu0)}
+                jval, jvg = mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
+                                          RATE_BOUNDS, MD_BOUNDS, bptt_steps=bptt)
 
             def evaluate(grad):
                 args_ = tuple(x.detach().numpy() for x in params)
                 if not grad:
                     return float(jval(*args_)), None
-                if ms_on:
-                    val, gs = ms["vg"](*args_, *(x.detach().numpy() for x in shoot_x), mu["now"])
-                else:
-                    val, gs = jvg(*args_)
+                val, gs = jvg(*args_)
                 return float(val), [torch.from_numpy(np.array(g, dtype=np.float64)) for g in gs]
-
-            def ms_status():
-                return [float(a) for a in ms["parts"](*(x.detach().numpy() for x in params + shoot_x))]
-
-            def parts_of(x):
-                return [float(a) for a in jparts(*(t.detach().numpy() for t in x))]
         else:
             wb = batch(wins)
-            ms_on, shoot_x = False, []
 
             def evaluate(grad):
                 for x in params:
                     x.grad = None
                 with torch.set_grad_enabled(grad):
                     p_, md_, rate_ = lp.bounded(*params)
-                    # rho, v = simulate(topo, wb, p_, md_, rate_, bptt_steps=bptt)
-                    # loss = eq5(topo, wb, rho, v, scale)
-                    out = simulate(topo, wb, p_, md_, rate_, bptt_steps=bptt, return_shortfall=use_entry)
-                    rho, v, sf = out if use_entry else (*out, None)
-                    loss, _ = total_loss(topo, lp, wb, rho, v, p_, rate_, scale, weights, emp, topo.d_s, sf=sf)
+                    rho, v = simulate(topo, wb, p_, md_, rate_, bptt_steps=bptt)
+                    loss = eq5(topo, wb, rho, v, scale)
                 if not grad:
                     return float(loss), None
                 loss.backward()
                 return float(loss), [x.grad.clone() for x in params]
 
-            def parts_of(x):
-                with torch.no_grad():
-                    p_, md_, rate_ = lp.bounded(*x)
-                    # rho, v = simulate(topo, wb, p_, md_, rate_)
-                    out = simulate(topo, wb, p_, md_, rate_, return_shortfall=use_entry)
-                    rho, v, sf = out if use_entry else (*out, None)
-                    return [float(a) for a in total_loss(topo, lp, wb, rho, v, p_, rate_, scale, weights, emp,
-                                                         topo.d_s, sf=sf)[1]]
-
-        # opt = torch.optim.Adam(params, lr=args.lr)
-        groups = [{"params": params, "lr": args.lr}]
-        if shoot_x:
-            groups.append({"params": shoot_x, "lr": args.shooting_lr if args.shooting_lr else args.lr})
-        opt = torch.optim.Adam(groups)
-        opt_vars = params + shoot_x
+        opt = torch.optim.Adam(params, lr=args.lr)
         sched = (torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.iters, eta_min=args.lr * args.lr_min_frac)
                  if args.lr_min_frac > 0 else None)
         start, _ = evaluate(False)
-        start_parts = parts_of(params) if extra else None
         best = {"loss": start, "x": [x.detach().clone() for x in params], "it": 0}
         norms, skipped, since, stopped = [], 0, 0, None
         recovered_at = []       # steps where divergence recovery rolled back to the best
-        ms_start = ms_status() if ms_on else None
-        true_loss = start
         for it in range(1, args.iters + 1):
-            if ms_on:   # continuity weight: geometric mu0 -> mu1 over the stage
-                mu["now"] = mu0 * (mu1 / mu0) ** ((it - 1) / max(args.iters - 1, 1))
             loss, grads = evaluate(True)
-            # if not math.isfinite(loss):
-            #     grads = [torch.zeros_like(g) for g in grads]
-            # elif loss < best["loss"]:
-            #     best.update(loss=loss, x=[x.detach().clone() for x in params], it=it)
-            #     since = 0
-            # else:
-            #     since += 1
-            if ms_on:
-                # the shooting objective is not eq. 5 until the gaps close: judge the parameters by the
-                # true (single-shooting, whole-window) eq. 5 every --shooting-eval-every steps
-                if not math.isfinite(loss):
-                    grads = [torch.zeros_like(g) for g in grads]
-                if it == 1 or it % args.shooting_eval_every == 0:
-                    true_loss, _ = evaluate(False)
-                    if math.isfinite(true_loss) and true_loss < best["loss"]:
-                        best.update(loss=true_loss, x=[x.detach().clone() for x in params], it=it)
-                        since = 0
-                    else:
-                        since += args.shooting_eval_every if it > 1 else 1
-                    if it == 1 or it % (5 * args.shooting_eval_every) == 0:
-                        st = ms_status()
-                        print(f"{label}   step {it}: true eq5 {true_loss:.4g} (best {best['loss']:.4g}) | segments "
-                              f"eq5 {st[0]:.4g}, continuity {st[1]:.3g} x mu {mu['now']:.3g}, rms gap "
-                              f"{st[2]:.2f} veh/km {st[3]:.2f} km/h {st[4]:.2f} veh", flush=True)
-            elif not math.isfinite(loss):
+            if not math.isfinite(loss):
                 grads = [torch.zeros_like(g) for g in grads]
             elif loss < best["loss"]:
                 best.update(loss=loss, x=[x.detach().clone() for x in params], it=it)
@@ -1139,7 +815,7 @@ def fit(topo, lp, days, args, raw0, md0, rate0, label, checkpoint=None):
             # stage's best, or non-finite) rolls the parameters back to the best, resets Adam's moments
             # (polluted by the blow-up) and scales the learning rate (and the cosine schedule) by
             # --diverge-lr-mult; at most --diverge-max times per stage, then the old behaviour
-            if (args.diverge_factor and not ms_on and len(recovered_at) < args.diverge_max
+            if (args.diverge_factor and len(recovered_at) < args.diverge_max
                     and (not math.isfinite(loss) or loss > args.diverge_factor * best["loss"])):
                 with torch.no_grad():
                     for x, b in zip(params, best["x"]):
@@ -1161,19 +837,12 @@ def fit(topo, lp, days, args, raw0, md0, rate0, label, checkpoint=None):
                 if checkpoint is not None:
                     checkpoint(si, minutes, it, loss, best, params)
                 continue
-            # for x, g in zip(params, grads):
-            for x, g in zip(opt_vars, grads):
+            for x, g in zip(params, grads):
                 x.grad = torch.nan_to_num(g, nan=0.0, posinf=0.0, neginf=0.0)
             if lp.blocks is not None:
                 # --block-cells: one gradient per block (the mean; Adam is scale-free), so tied cells stay equal
                 params[0].grad = block_mean(params[0].grad, lp.blocks)
-            # gn = float(torch.nn.utils.clip_grad_norm_(params, args.clip_grad))
-            # gn = float(torch.nn.utils.clip_grad_norm_(opt_vars, args.clip_grad))
-            # clip the parameters on their own: one joint clip let the (mu-scaled) shooting-state
-            # gradients shrink the parameter step to nothing. Spike detection follows the parameters.
             gn = float(torch.nn.utils.clip_grad_norm_(params, args.clip_grad))
-            if shoot_x:
-                torch.nn.utils.clip_grad_norm_(shoot_x, args.clip_grad)
             recent = norms[-50:]
             norms.append(gn)
             if args.spike_factor and len(recent) >= 20 and gn > args.spike_factor * float(np.median(recent)):
@@ -1184,51 +853,24 @@ def fit(topo, lp, days, args, raw0, md0, rate0, label, checkpoint=None):
             if sched is not None:
                 sched.step()
             if checkpoint is not None:
-                # checkpoint(si, minutes, it, loss, best)
-                # checkpoint(si, minutes, it, loss, best, params)
-                checkpoint(si, minutes, it, true_loss if ms_on else loss, best, params)
+                checkpoint(si, minutes, it, loss, best, params)
             if args.patience and since >= args.patience:
                 stopped = it
                 break
         with torch.no_grad():
             for x, b in zip(params, best["x"]):
                 x.copy_(b)
-        end_parts = parts_of(params) if extra else None
-        ms_end = ms_status() if ms_on else None     # the last iterate's shooting states with the best parameters
-        # names = ["eq5", "wave", "wave speed", "speed dist", "smooth"]
-        # on = [True, use["wave"], use["speed"], use["dist"], weights["smooth"] > 0]
-        # names = ["eq5", "wave", "wave speed", "speed dist", "smooth", "rough"]
-        # on = [True, use["wave"], use["speed"], use["dist"], weights["smooth"] > 0, weights["rough"] > 0]
-        names = ["eq5", "wave", "wave speed", "speed dist", "smooth", "rough", "free flow", "entry"]
-        on = [True, use["wave"], use["speed"], use["dist"], weights["smooth"] > 0, weights["rough"] > 0,
-              use["free"], use_entry]
         history.append({"window_minutes": minutes, "windows": len(wins), "loss_start": start, "loss_end": best["loss"],
                         "best_at": best["it"], "steps": len(norms), "grad_norm_median": float(np.median(norms)),
                         "grad_norm_max": float(np.max(norms)), "spike_steps_skipped": skipped,
                         "stopped_early_at": stopped, "divergence_recoveries_at": recovered_at,
-                        "seconds": round(time.time() - t_start, 1),
-                        "weights": {k: (weights[k] if (use[k] if k in use else weights[k] > 0) else 0.0)
-                                    for k in weights},
-                        "parts_start": dict(zip(names, start_parts)) if extra else None,
-                        "parts_end": dict(zip(names, end_parts)) if extra else None,
-                        "shooting": ({"segment_minutes": args.shooting_minutes, "segments": N, "init": args.shooting_init,
-                                      "mu": [mu0, mu1], "eval_every": args.shooting_eval_every,
-                                      "start": dict(zip(["segments_eq5", "continuity", "rms_gap_rho_veh_km",
-                                                         "rms_gap_v_kmh", "rms_gap_queue_veh"], ms_start)),
-                                      "end": dict(zip(["segments_eq5", "continuity", "rms_gap_rho_veh_km",
-                                                       "rms_gap_v_kmh", "rms_gap_queue_veh"], ms_end))}
-                                     if ms_on else None)})
-        # print(f"{label} stage {minutes:g} min ({len(wins)} windows of {W} steps): eq5 {start:.4g} -> {best['loss']:.4g} "
-        parts_txt = (" [" + ", ".join(f"{n} {a:.4g} -> {b:.4g}" for n, a, b, o in zip(names, start_parts, end_parts, on)
-                                      if o) + "]") if extra else ""
+                        "seconds": round(time.time() - t_start, 1)})
         print(f"{label} stage {minutes:g} min ({len(wins)} windows of {W} steps): "
-              f"{'loss' if extra else 'eq5'} {start:.4g} -> {best['loss']:.4g}{parts_txt} "
+              f"eq5 {start:.4g} -> {best['loss']:.4g} "
               f"(best at step {best['it']}), grad norm median {np.median(norms):.3g} max {np.max(norms):.3g}"
               + (f", {skipped} spike steps skipped" if skipped else "")
               + (f", stopped at step {stopped}" if stopped else "")
               + (f", {len(recovered_at)} divergence recoveries (steps {recovered_at})" if recovered_at else "")
-              + (f", multiple shooting {N} x {args.shooting_minutes:g} min, rms gap {ms_end[2]:.2f} veh/km "
-                 f"{ms_end[3]:.2f} km/h" if ms_on else "")
               + f", {time.time() - t_start:.0f} s", flush=True)
     return [x.detach() for x in params], history
 
@@ -1286,19 +928,15 @@ def fit_shared(topos, lps, days_by_road, args, Z0, idx, md_rate0, label, checkpo
     raw-matrix gradient is scattered back onto Z (row 0 collects every main-lane cell of every
     road). The roads run at the same time (one thread each; with --day-parallel N each road's shards
     on its own N XLA devices). Same Adam / clipping / spike skipping / cosine / divergence recovery /
-    patience / best as fit(); JAX backend, eq. 5 (+ smooth, entry), no multiple shooting."""
+    patience / best as fit(); JAX backend, eq. 5."""
     from concurrent.futures import ThreadPoolExecutor
     import metanet_lanes_jax as mlj
-    mlj.LOSS = LOSS_KIND                              # --loss (read by make_loss)
-    if args.backend != "jax" or args.shooting_minutes > 0:
-        raise SystemExit("--share-main-lanes needs --backend jax and no --shooting-minutes")
+    if args.backend != "jax":
+        raise SystemExit("--share-main-lanes needs --backend jax")
     R = len(topos)
     params = [Z0.clone().requires_grad_(True)]
     for md0, rate0 in md_rate0:
         params += [md0.clone().to(torch.float64).requires_grad_(True), rate0.clone().to(torch.float64).requires_grad_(True)]
-    weights = dict(wave=args.wave_weight, speed=args.wave_speed_weight, dist=args.speed_dist_weight,
-                   smooth=args.smooth_weight, rough=args.rough_weight, free=args.wave_free_weight,
-                   entry=args.entry_weight)
     scales = [(max(float(d.v[1:, t.loss_idx].max()) for d in ds), max(float(d.rho[1:, t.loss_idx].max()) for d in ds),
                max(float((d.rho * d.v)[1:, t.loss_idx].max()) for d in ds)) for t, ds in zip(topos, days_by_road)]
     pool = ThreadPoolExecutor(max_workers=R)
@@ -1315,19 +953,14 @@ def fit_shared(topos, lps, days_by_road, args, Z0, idx, md_rate0, label, checkpo
             wins, W = windows_of(days, minutes)
             n_wins.append(len(wins))
             bptt = int(round(args.bptt_minutes * 60.0 / topo.d_s)) if args.bptt_minutes > 0 else None
-            use = {k_: weights[k_] > 0 and minutes >= args.wave_min_window for k_ in ("wave", "speed", "dist", "free")}
-            emp = wave_terms_data(topo, batch(wins), topo.d_s, use, lowpass_s=args.wave_lowpass_s,
-                                  rough=weights["rough"] > 0)
-            extra = any(use.values()) or weights["smooth"] > 0 or weights["rough"] > 0 or weights["entry"] > 0
-            terms = mlj.lane_terms(topo, lp, weights, emp, topo.d_s) if extra else None
             wb_np = {k_: np.stack([w[k_] for w in wins]) for k_ in ("rho", "v", "ramp_q", "ramp_v")}
             if args.day_parallel > 1:
                 mk = mlj.make_loss_parallel(topo, lp, wb_np, scales[k], core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
-                                            RATE_BOUNDS, MD_BOUNDS, args.day_parallel, bptt_steps=bptt, terms=terms,
+                                            RATE_BOUNDS, MD_BOUNDS, args.day_parallel, bptt_steps=bptt,
                                             device_offset=k * args.day_parallel)
             else:
                 mk = mlj.make_loss(topo, lp, wb_np, scales[k], core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
-                                   RATE_BOUNDS, MD_BOUNDS, bptt_steps=bptt, terms=terms, return_parts=True)
+                                   RATE_BOUNDS, MD_BOUNDS, bptt_steps=bptt)
             jval.append(mk[0])
             jvg.append(mk[1])
 
@@ -1482,11 +1115,7 @@ def report_day(topo, lp, day: LaneDay, x, label: str) -> dict:
         waves[name]["wave_speed_kmh"] = core.wave_speed_np(vx, day.d_s, topo.xsec_m)
     scale = (float(day.v[1:, li].max()), float(day.rho[1:, li].max()), float((day.rho * day.v)[1:, li].max()))
     full = batch([day.window(0, day.K)])
-    # e5 = float(eq5(topo, full, torch.tensor(rho)[None], torch.tensor(v)[None], scale))
-    e5 = float(eq5(topo, full, torch.tensor(rho)[None], torch.tensor(v)[None], scale, kind="original"))
-    if LOSS_KIND == "wasserstein":             # the trained loss too; eq5 above stays comparable across runs
-        ew = float(eq5(topo, full, torch.tensor(rho)[None], torch.tensor(v)[None], scale, kind="wasserstein"))
-        print(f"{label}: free-running Wasserstein loss {ew:.4f}", flush=True)
+    e5 = float(eq5(topo, full, torch.tensor(rho)[None], torch.tensor(v)[None], scale))
     print(f"{label}: free-running eq5 {e5:.4f} | cross-section waves data/sim: amplitude "
           f"{waves['data']['amplitude_kmh']:.1f}/{waves['simulation']['amplitude_kmh']:.1f} km/h, period "
           f"{waves['data']['period_min']:.1f}/{waves['simulation']['period_min']:.1f} min, wave speed "
@@ -1571,20 +1200,14 @@ def calibrate_road(args, road: str):
            "grid": {"cell_length_m": "network.json", "time_step_s": d_s, "cells": topo.ids},
            "optimiser": {"stages": history, "lr": args.lr, "iters_per_stage": args.iters, "backend": args.backend,
                          "init_from": args.init_from, "init_from_lanes": args.init_from_lanes,
-                         "bptt_minutes": args.bptt_minutes, "block_cells": args.block_cells, "loss": args.loss,
+                         "bptt_minutes": args.bptt_minutes, "block_cells": args.block_cells,
                          "divergence_recovery": ({"factor": args.diverge_factor, "lr_mult": args.diverge_lr_mult,
                                                   "max": args.diverge_max} if args.diverge_factor else None),
-                         "shooting": ({"segment_minutes": args.shooting_minutes, "mu": args.continuity_weight,
-                                       "init": args.shooting_init, "lr": args.shooting_lr,
-                                       "eval_every": args.shooting_eval_every} if args.shooting_minutes > 0 else None),
-                         "weights": {"wave": args.wave_weight, "wave_speed": args.wave_speed_weight,
-                                     "speed_dist": args.speed_dist_weight, "smooth": args.smooth_weight,
-                                     "wave_min_window": args.wave_min_window, "rough": args.rough_weight,
-                                     "wave_lowpass_s": args.wave_lowpass_s, "wave_free": args.wave_free_weight,
-                                     "entry": args.entry_weight, "rho_max_min": args.rho_max_min,
-                                     # "tau_max": args.tau_max}},
-                                     "tau_max": args.tau_max, "kappa_min": args.kappa_min,
-                                     "eta_max": args.eta_max, "alpha_max": args.alpha_max}},
+                         # (refactor phase 2: "loss", "shooting" and the loss-term weights dropped; the bound
+                         #  overrides that shared the "weights" record now have their own)
+                         "bounds": {"rho_max_min": args.rho_max_min, "tau_max": args.tau_max,
+                                    "kappa_min": args.kappa_min, "eta_max": args.eta_max,
+                                    "alpha_max": args.alpha_max}},
            **to_result(topo, lp, *x), "report": {}}
     for day, cfg_day in zip(days, args.days):
         res["report"][cfg_day] = report_day(topo, lp, day, x, f"{cfg_day} road {road}")
@@ -1675,17 +1298,11 @@ def calibrate_roads_shared(args, roads) -> dict:
                              "bptt_minutes": args.bptt_minutes,
                              "divergence_recovery": ({"factor": args.diverge_factor, "lr_mult": args.diverge_lr_mult,
                                                       "max": args.diverge_max} if args.diverge_factor else None),
-                             "shooting": None,
                              "shared_main_lanes": {"roads": list(roads), "lanes": list(MAIN_LANES),
                                                    "parameter_rows": n_rows},
-                             "weights": {"wave": args.wave_weight, "wave_speed": args.wave_speed_weight,
-                                         "speed_dist": args.speed_dist_weight, "smooth": args.smooth_weight,
-                                         "wave_min_window": args.wave_min_window, "rough": args.rough_weight,
-                                         "wave_lowpass_s": args.wave_lowpass_s, "wave_free": args.wave_free_weight,
-                                         "entry": args.entry_weight, "rho_max_min": args.rho_max_min,
-                                         # "tau_max": args.tau_max}},
-                                         "tau_max": args.tau_max, "kappa_min": args.kappa_min,
-                                         "eta_max": args.eta_max, "alpha_max": args.alpha_max}},
+                             "bounds": {"rho_max_min": args.rho_max_min, "tau_max": args.tau_max,
+                                        "kappa_min": args.kappa_min, "eta_max": args.eta_max,
+                                        "alpha_max": args.alpha_max}},
                **to_result(topo, lp, *xr), "report": {}}
         for day, cfg_day in zip(days, args.days):
             res["report"][cfg_day] = report_day(topo, lp, day, xr, f"{cfg_day} road {road}")
@@ -1714,48 +1331,24 @@ def main() -> None:
     p.add_argument("--diverge-factor", type=float, default=0.0,
                    help="divergence recovery: when a step's loss exceeds this x the stage's best (or is not "
                         "finite), roll back to the best, reset Adam and scale the lr by --diverge-lr-mult; "
-                        "0 = off (not with --shooting-minutes)")
+                        "0 = off")
     p.add_argument("--diverge-lr-mult", type=float, default=0.5)
     p.add_argument("--diverge-max", type=int, default=10, help="divergence recoveries allowed per stage")
     p.add_argument("--patience", type=int, default=0, help="end a stage after this many steps without a new best; 0 = off")
     p.add_argument("--lr-min-frac", type=float, default=0.0, help="cosine decay to this fraction of --lr; 0 = constant")
     p.add_argument("--bptt-minutes", type=float, default=5.0)
-    p.add_argument("--loss", choices=["original", "wasserstein"], default="original",
-                   help="data term: original = eq. 5 (squared speed/density/flow errors, weights 20/1/1 over the "
-                        "data maxima); wasserstein = the same weights and scales on the 1-D Wasserstein distance "
-                        "(W1) between simulated and observed values of each scored cell over each window's steps")
+    # (refactor phase 2, 2026-12-28: --loss {original,wasserstein} removed: the loss is always eq. 5)
     p.add_argument("--block-cells", type=int, default=1,
                    help="tie each mainline lane's parameters over blocks of ~N consecutive cells (4 = ~400 m on "
                         "the 100 m grid), never across a ramp junction or a lane add/drop (cell_blocks); ramp and "
                         "boundary cells stay per cell. Results keep one entry per cell (equal within a block). "
                         "1 = off (every cell its own parameters)")
-    p.add_argument("--shooting-minutes", type=float, default=0.0,
-                   help="multiple shooting (jax, eq. 5 [+ smooth, entry] only): cut every window into segments of "
-                        "this length, each from free start states joined by a continuity penalty; gradients cross "
-                        "one segment only (--bptt-minutes ignored); 0 = off (single shooting)")
-    p.add_argument("--continuity-weight", type=float, nargs="+", default=[10.0, 1000.0],
-                   help="continuity penalty weight mu: one value, or START END (geometric over each stage)")
-    p.add_argument("--shooting-init", choices=["data", "sim"], default="data",
-                   help="segment start states: the observed state, or the current parameters' free run "
-                        "(origin queues always from the free run)")
-    p.add_argument("--shooting-lr", type=float, default=None, help="Adam lr of the shooting states (default --lr)")
-    p.add_argument("--shooting-eval-every", type=int, default=10,
-                   help="evaluate the true single-shooting eq. 5 (best / early stop / checkpoints) every N steps")
+    # (refactor phase 2, 2026-12-28: multiple shooting -- --shooting-minutes, --continuity-weight,
+    #  --shooting-init, --shooting-lr, --shooting-eval-every -- removed)
     p.add_argument("--backend", choices=["jax", "torch"], default="jax")
-    p.add_argument("--wave-weight", type=float, default=0.0,
-                   help="cross-section stop-and-go spectrum + amplitude term (lane-merged fw.wave_loss); 0 = off")
-    p.add_argument("--wave-speed-weight", type=float, default=0.0,
-                   help="cross-section 600 m lagged-correlation (wave speed) term; 0 = off")
-    p.add_argument("--speed-dist-weight", type=float, default=0.0,
-                   help="cross-section congested speed distribution term; 0 = off")
-    p.add_argument("--wave-min-window", type=float, default=30.0,
-                   help="wave terms only in stages with windows at least this long (minutes)")
-    p.add_argument("--wave-lowpass-s", type=float, default=60.0,
-                   help="moving average (s) applied to simulated and data cross-section speeds before the wave "
-                        "terms, so grid-scale oscillation earns nothing; 0 = off (the runs before 2026-11-29 evening)")
-    p.add_argument("--entry-weight", type=float, default=0.0,
-                   help="entry-shortfall penalty: per step and entrance (upstream lanes, on-ramps), the new "
-                        "demand the first cell's supply cannot take, (max(0, demand - supply) / 500 veh/h)^2; 0 = off")
+    # (refactor phase 2: the optional loss terms -- --wave-weight, --wave-speed-weight, --speed-dist-weight,
+    #  --wave-min-window, --wave-lowpass-s, --entry-weight, --wave-free-weight, --rough-weight,
+    #  --smooth-weight -- removed)
     # p.add_argument("--rho-max-min", type=float, default=40.0,
     #                help="lower bound on rho_max (veh/km/lane), every cell; I-24 jam densities are ~60-90")
     # default None (2026-12-18): the lower bound then comes from BOUNDS / RAMP_BOUNDS' rho_max_veh_per_km_lane
@@ -1774,16 +1367,6 @@ def main() -> None:
     p.add_argument("--alpha-max", type=float, default=None,
                    help="upper bound on alpha, every cell (default: BOUNDS' 6); a large alpha makes the "
                         "equilibrium speed curve flat up to rho_crit and steep after it")
-    p.add_argument("--wave-free-weight", type=float, default=0.0,
-                   help="free-flow counterpart of the wave terms: where the data's 10-min trend is free-flowing, "
-                        "sorted speeds + oscillation amplitude of the simulation vs the data (penalises waves "
-                        "that outlive the real jam); 0 = off")
-    p.add_argument("--rough-weight", type=float, default=0.0,
-                   help="grid-scale roughness penalty: per-lane speed second differences (space and time) above "
-                        "the data's, per window; 0 = off")
-    p.add_argument("--smooth-weight", type=float, default=0.0,
-                   help="smoothness of each lane's parameters along the lane (and of the lane-change rate "
-                        "between stations), per 200 m; 0 = off")
     # p.add_argument("--checkpoint-every", type=int, default=0)
     p.add_argument("--checkpoint-every", type=int, default=10,
                    help="write the current parameters every N steps to checkpoints/road<id>/<stage>_<min>min/"
@@ -1793,10 +1376,8 @@ def main() -> None:
                    help="JAX backend: split each stage's window batch into this many shards (windows are "
                         "day-major: = the number of days gives one day per shard) and run them at the same "
                         "time on separate XLA CPU devices, one core each; losses and gradients are combined "
-                        "exactly. For multi-day fits at ~single-day wall time per step. eq. 5 (+ smooth, entry) "
-                        # "only; ignored with multiple shooting. 0/1 = off (one batch on one core)")
-                        "only; also with multiple shooting (mlj.make_loss_parallel_shoot). 0/1 = off (one "
-                        "batch on one core)")
+                        "exactly. For multi-day fits at ~single-day wall time per step. 0/1 = off (one batch on "
+                        "one core)")
     p.add_argument("--share-main-lanes", action="store_true",
                    help="fit every road in --roads in ONE joint optimisation with a single 7-value parameter set "
                         "for every main-lane cell (lanes -1..-4, every station) of every road; lane -5 and ramp "
@@ -1814,8 +1395,6 @@ def main() -> None:
                         "but screenline")
     p.add_argument("--output-dir", default=os.path.join(HERE, "run_data", "calibration_metanet_lanes_full_forward"))
     args = p.parse_args()
-    global LOSS_KIND
-    LOSS_KIND = args.loss
     torch.set_num_threads(args.threads)
     if args.day_parallel > 1:
         # must precede the first jax import (metanet_lanes_jax reads it to set the XLA device count)
@@ -1831,27 +1410,19 @@ def main() -> None:
     os.makedirs(args.output_dir, exist_ok=True)
     # tag = ("L100_dt2_lanes_forward_" + "-".join(f"{m:g}" for m in args.window_minutes) + "min"
     #        + ("_queue" if args.origin_queue else ""))
+    # (refactor phase 2: the loss-term weight, low-pass, _ms and _wass parts of the tag went with their options;
+    #  with those off they added nothing, so file names are unchanged)
     tag = ("L100_dt2_lanes_forward_" + "-".join(f"{m:g}" for m in args.window_minutes) + "min"
            + ("_queue" if args.origin_queue else "")
-           + "".join(f"_{n}{w:g}" for n, w in (("wave", args.wave_weight), ("speed", args.wave_speed_weight),
-                                                ("dist", args.speed_dist_weight), ("smooth", args.smooth_weight),
-                                                ("rough", args.rough_weight), ("free", args.wave_free_weight),
-                                                ("entry", args.entry_weight))
-                     if w > 0)
-           + (f"_lp{args.wave_lowpass_s:g}" if args.wave_lowpass_s > 0 and
-              (args.wave_weight > 0 or args.wave_speed_weight > 0 or args.speed_dist_weight > 0
-               or args.wave_free_weight > 0) else "")
            # + (f"_rhomax{args.rho_max_min:g}" if args.rho_max_min != 40.0 else "")
            + (f"_rhomax{args.rho_max_min:g}" if args.rho_max_min is not None and args.rho_max_min != 40.0 else "")
            + (f"_taumax{args.tau_max:g}" if args.tau_max is not None else "")
            + (f"_kappamin{args.kappa_min:g}" if args.kappa_min is not None else "")
            + (f"_etamax{args.eta_max:g}" if args.eta_max is not None else "")
            + (f"_alphamax{args.alpha_max:g}" if args.alpha_max is not None else "")
-           + (f"_ms{args.shooting_minutes:g}" if args.shooting_minutes > 0 else "")
            + ("_sharedmain" if args.share_main_lanes else "")
            + (f"_ramp{args.ramp_demand}" if args.ramp_demand != "ids" else "")
-           + (f"_block{args.block_cells}" if args.block_cells > 1 else "")
-           + ("_wass" if args.loss == "wasserstein" else ""))
+           + (f"_block{args.block_cells}" if args.block_cells > 1 else ""))
     if args.share_main_lanes and args.block_cells > 1:
         raise SystemExit("--block-cells is not implemented with --share-main-lanes (that mode already ties "
                          "every main-lane cell)")

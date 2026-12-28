@@ -188,13 +188,15 @@ METANET_LANES_CALIBRATOR = os.path.join(HERE, "sim_calibration_metanet_lanes_ful
 # the mainline, 10 x 15-minute windows, 15-min truncated BPTT, Adam lr 0.0025 for 200k steps, eq. (5) loss,
 # divergence recovery at 1000 x the stage's best -- all from its result JSON. Not recorded there and taken
 # from its sibling runs (cb67 etc.): no spike skipping, cosine decay to 0.1 x lr, no early stop. The parameter
-# BOUNDS are not flags: they are sim_calibration_metanet_full.BOUNDS plus the lanes calibrator's rho_max
-# (110-150), as they stand when the stage runs (cb114's: tau 5-60 s, eta 5-90, kappa 1-100, v_f 80-130,
-# rho_c 15-40, alpha 1-3); the stage records them in the sidecar.
+# BOUNDS are not flags: they are metanet_lanes_core.BOUNDS (formerly sim_calibration_metanet_full.BOUNDS) plus
+# the lanes calibrator's rho_max (110-150), as they stand when the stage runs (cb114's: tau 5-60 s, eta 5-90,
+# kappa 1-100, v_f 80-130, rho_c 15-40, alpha 1-3); the stage records them in the sidecar.
+# METANET_LANES_FLAGS = [... "--block-cells", "1", "--loss", "original", "--backend", "jax", "--threads", "1"]
+# (--loss removed from the calibrator in the 2026-12-28 refactor: eq. 5 is its only loss)
 METANET_LANES_FLAGS = ["--offset", "3300", "--hours", "2.5", "--origin-queue", "--ramp-demand", "mainline",
                        "--window-minutes", "15", "--bptt-minutes", "15", "--lr", "0.0025", "--iters", "200000",
                        "--lr-min-frac", "0.1", "--spike-factor", "0", "--patience", "0", "--diverge-factor", "1000",
-                       "--block-cells", "1", "--loss", "original", "--backend", "jax", "--threads", "1"]
+                       "--block-cells", "1", "--backend", "jax", "--threads", "1"]
 METANET_LANES_DIR = "metanet_lanes"                          # the calibrator's run folder inside the dataset
 METANET_LANES_RESULT = "metanet_lanes_road{road}.json"       # the final parameters (checkpoints/road<R>/best.json)
 METANET_LANES_SIDECAR = "metanet_lanes_road{road}_meta.json"  # how they were made
