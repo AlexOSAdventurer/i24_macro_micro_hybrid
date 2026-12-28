@@ -23,7 +23,7 @@ import numpy as np
 import torch
 
 import sim_calibration_metanet_lanes_full_forward as lf
-import sim_calibration_metanet_network_full as net
+# import sim_calibration_metanet_network_full as net   (unused: net.CONFIG_DIR appears only in a comment)
 
 
 def label_of(path: str) -> str:

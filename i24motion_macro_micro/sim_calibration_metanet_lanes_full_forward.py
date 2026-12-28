@@ -40,29 +40,19 @@ import torch
 
 import metanet_lanes_full as mlf
 import metanet_segments_full as msf
-import sim_calibration_metanet_network_full as net
+# import sim_calibration_metanet_network_full as net
+import metanet_lanes_core as core          # refactor phase 1: what this script borrowed from the gen 2/3 calibrators
+from metanet_lanes_core import day_config_path  # moved there; still importable from here
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DT = torch.float64
 torch.set_default_dtype(DT)
 PARAMS = ["tau_s", "eta_km2_per_h", "kappa_veh_per_km_lane", "v_free_kmh", "rho_crit_veh_per_km_lane", "alpha",
           "rho_max_veh_per_km_lane"]
-BOUNDS = dict(net.BOUNDS, rho_max_veh_per_km_lane=(110.0, 150.0))
-RAMP_BOUNDS = dict(net.RAMP_BOUNDS, rho_max_veh_per_km_lane=(110.0, 150.0))
+BOUNDS = dict(core.BOUNDS, rho_max_veh_per_km_lane=(110.0, 150.0))
+RAMP_BOUNDS = dict(core.RAMP_BOUNDS, rho_max_veh_per_km_lane=(110.0, 150.0))
 RATE_BOUNDS = (0.0, 1.0)          # lane-change rate, 1/s (the LWR map uses ~0.23)
-MD_BOUNDS = net.MERGE_DELTA_BOUNDS
-
-
-def day_config_path(day: str) -> str:
-    """The config of a --days entry: config_full/<day>.json (the 2022 days), else
-    config_full/<year>/<day>.json (the live-database days, e.g. config_full/2026/2026-12-02.json)."""
-    flat = os.path.join(net.CONFIG_DIR, f"{day}.json")
-    if os.path.exists(flat):
-        return flat
-    by_year = os.path.join(net.CONFIG_DIR, day[:4], f"{day}.json")
-    if os.path.exists(by_year):
-        return by_year
-    raise SystemExit(f"day {day}: neither {flat} nor {by_year} exists")
+MD_BOUNDS = core.MERGE_DELTA_BOUNDS
 
 
 # --------------------------------------------------------------------------- #
@@ -496,10 +486,10 @@ def simulate(topo: LaneTopology, wb: dict, p: torch.Tensor, md: torch.Tensor, ra
         V = vf * torch.exp(-(1.0 / alpha) * (torch.clamp(rho, min=1e-12) / rc) ** alpha)
         num = scat(pm_d, (q * v)[:, pm_s])
         den = scat(pm_d, q[:, pm_s])
-        v_multi = (num + net.FLOW_EPS * v) / (den + net.FLOW_EPS)
+        v_multi = (num + core.FLOW_EPS * v) / (den + core.FLOW_EPS)
         v_up = torch.where(multi_up, v_multi, torch.where(single_up, v[:, up_single], v))
         v_up = v_up.index_copy(1, on, wb["ramp_v"][:, k])
-        dn_multi = scat(sm_d, (rho * rho)[:, sm_s]) / (scat(sm_d, rho[:, sm_s]) + net.DENSITY_EPS)
+        dn_multi = scat(sm_d, (rho * rho)[:, sm_s]) / (scat(sm_d, rho[:, sm_s]) + core.DENSITY_EPS)
         rho_dn = torch.where(multi_dn, dn_multi, torch.where(single_dn, rho[:, dn_single], rho))
         ramp_in = scat(pr_d, q[:, pr_s])
         merge = torch.where(has_rp, md * dh * ramp_in * v / (L * (rho + kap)), torch.zeros_like(v))
@@ -542,7 +532,7 @@ def eq5(topo: LaneTopology, wb: dict, rho: torch.Tensor, v: torch.Tensor, scale,
     li = torch.tensor(topo.loss_idx, dtype=torch.long)
     r, vv = rho[:, 1:, li], v[:, 1:, li]
     ro, vo = wb["rho"][:, 1:, li], wb["v"][:, 1:, li]
-    W = net.WEIGHTS
+    W = core.WEIGHTS
     if kind == "wasserstein":
         return (W["v"] * wasserstein_1d(vv, vo) / vmax + W["rho"] * wasserstein_1d(r, ro) / rmax
                 + W["q"] * wasserstein_1d(r * vv, ro * vo) / qmax).mean()
@@ -907,7 +897,7 @@ def to_result(topo: LaneTopology, lp: LaneParams, raw, md_raw, rate_raw) -> dict
 def check(args) -> None:
     """This simulator against metanet_lanes_full.build_lane_simulation (simulation.py) on
     a free run with the start parameters."""
-    # config = json.load(open(os.path.join(net.CONFIG_DIR, f"{args.days[0]}.json")))
+    # config = json.load(open(os.path.join(core.CONFIG_DIR, f"{args.days[0]}.json")))
     config = json.load(open(day_config_path(args.days[0])))
     d_s = float(config["road_data"][args.roads[0]]["time_step"])
     topo = LaneTopology(config, args.roads[0], d_s)
@@ -992,17 +982,17 @@ def fit(topo, lp, days, args, raw0, md0, rate0, label, checkpoint=None):
             import metanet_lanes_jax as mlj
             mlj.LOSS = LOSS_KIND                      # --loss (read by make_loss)
             wb_np = {k: np.stack([w[k] for w in wins]) for k in ("rho", "v", "ramp_q", "ramp_v")}
-            # jval, jvg = mlj.make_loss(topo, lp, wb_np, scale, net.FLOW_EPS, net.DENSITY_EPS, net.WEIGHTS,
+            # jval, jvg = mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
             #                           RATE_BOUNDS, MD_BOUNDS, bptt_steps=bptt)
             terms = mlj.lane_terms(topo, lp, weights, emp, topo.d_s) if extra else None
-            # jval, jvg, jparts = mlj.make_loss(topo, lp, wb_np, scale, net.FLOW_EPS, net.DENSITY_EPS, net.WEIGHTS,
+            # jval, jvg, jparts = mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
             #                                   RATE_BOUNDS, MD_BOUNDS, bptt_steps=bptt, terms=terms,
             #                                   return_parts=True)
             ms_on = bool(shoot) and W % shoot == 0 and W // shoot >= 2
             if shoot and not ms_on:
                 print(f"{label} stage {minutes:g} min: shooting segment {args.shooting_minutes:g} min "
                       f"{'does not divide' if W % shoot else 'is the whole'} window -> single shooting", flush=True)
-            # mk = mlj.make_loss(topo, lp, wb_np, scale, net.FLOW_EPS, net.DENSITY_EPS, net.WEIGHTS,
+            # mk = mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
             #                    RATE_BOUNDS, MD_BOUNDS, bptt_steps=bptt, terms=terms,
             #                    return_parts=True, return_states=ms_on)
             # jval, jvg, jparts = mk[:3]
@@ -1011,17 +1001,17 @@ def fit(topo, lp, days, args, raw0, md0, rate0, label, checkpoint=None):
                 # --day-parallel: the window batch split into shards (one per day when it equals the
                 # number of days) run at the same time on separate XLA CPU devices, losses / gradients
                 # combined exactly (mlj.make_loss_parallel)
-                mk = mlj.make_loss_parallel(topo, lp, wb_np, scale, net.FLOW_EPS, net.DENSITY_EPS, net.WEIGHTS,
+                mk = mlj.make_loss_parallel(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
                                             RATE_BOUNDS, MD_BOUNDS, args.day_parallel, bptt_steps=bptt, terms=terms)
                 if ms_on:
                     # (2026-12-18) multiple shooting is day-parallel too (the true eq. 5 here, the shooting
                     # loss in mlj.make_loss_parallel_shoot below); the free-run states for the shooting
                     # start values come from a single-device make_loss, used once (jit compiles on first call)
-                    mk = mk + (mlj.make_loss(topo, lp, wb_np, scale, net.FLOW_EPS, net.DENSITY_EPS, net.WEIGHTS,
+                    mk = mk + (mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
                                              RATE_BOUNDS, MD_BOUNDS, terms=terms, return_parts=True,
                                              return_states=True)[3],)
             else:
-                mk = mlj.make_loss(topo, lp, wb_np, scale, net.FLOW_EPS, net.DENSITY_EPS, net.WEIGHTS,
+                mk = mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
                                    RATE_BOUNDS, MD_BOUNDS, bptt_steps=bptt, terms=terms,
                                    return_parts=True, return_states=ms_on)
             jval, jvg, jparts = mk[:3]
@@ -1029,14 +1019,14 @@ def fit(topo, lp, days, args, raw0, md0, rate0, label, checkpoint=None):
             if ms_on:
                 # multiple shooting (mlj.make_loss(shoot_steps)): the shooting states join Adam's
                 # variables; best / early stop / checkpoints follow the TRUE single-shooting eq. 5
-                # ms = mlj.make_loss(topo, lp, wb_np, scale, net.FLOW_EPS, net.DENSITY_EPS, net.WEIGHTS,
+                # ms = mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
                 #                    RATE_BOUNDS, MD_BOUNDS, terms=terms, shoot_steps=shoot)
                 if args.day_parallel > 1:
-                    ms = mlj.make_loss_parallel_shoot(topo, lp, wb_np, scale, net.FLOW_EPS, net.DENSITY_EPS,
-                                                      net.WEIGHTS, RATE_BOUNDS, MD_BOUNDS, args.day_parallel, shoot,
+                    ms = mlj.make_loss_parallel_shoot(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS,
+                                                      core.WEIGHTS, RATE_BOUNDS, MD_BOUNDS, args.day_parallel, shoot,
                                                       terms=terms)
                 else:
-                    ms = mlj.make_loss(topo, lp, wb_np, scale, net.FLOW_EPS, net.DENSITY_EPS, net.WEIGHTS,
+                    ms = mlj.make_loss(topo, lp, wb_np, scale, core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
                                        RATE_BOUNDS, MD_BOUNDS, terms=terms, shoot_steps=shoot)
                 N = ms["N"]
                 idx = np.arange(1, N) * shoot                      # segment start times
@@ -1332,11 +1322,11 @@ def fit_shared(topos, lps, days_by_road, args, Z0, idx, md_rate0, label, checkpo
             terms = mlj.lane_terms(topo, lp, weights, emp, topo.d_s) if extra else None
             wb_np = {k_: np.stack([w[k_] for w in wins]) for k_ in ("rho", "v", "ramp_q", "ramp_v")}
             if args.day_parallel > 1:
-                mk = mlj.make_loss_parallel(topo, lp, wb_np, scales[k], net.FLOW_EPS, net.DENSITY_EPS, net.WEIGHTS,
+                mk = mlj.make_loss_parallel(topo, lp, wb_np, scales[k], core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
                                             RATE_BOUNDS, MD_BOUNDS, args.day_parallel, bptt_steps=bptt, terms=terms,
                                             device_offset=k * args.day_parallel)
             else:
-                mk = mlj.make_loss(topo, lp, wb_np, scales[k], net.FLOW_EPS, net.DENSITY_EPS, net.WEIGHTS,
+                mk = mlj.make_loss(topo, lp, wb_np, scales[k], core.FLOW_EPS, core.DENSITY_EPS, core.WEIGHTS,
                                    RATE_BOUNDS, MD_BOUNDS, bptt_steps=bptt, terms=terms, return_parts=True)
             jval.append(mk[0])
             jvg.append(mk[1])
@@ -1483,13 +1473,13 @@ def report_day(topo, lp, day: LaneDay, x, label: str) -> dict:
     # return {"per_hour": hours, "origin_queues": queues, "lane_density_sim_data": loads}
     # Waves on the cross-section speed (what the wave terms fit), and eq. 5 over the whole
     # free run (scaled by this day's own data maxima).
-    import sim_calibration_metanet_network_full_forward as fw
+    # import sim_calibration_metanet_network_full_forward as fw   (the diagnostics now in metanet_lanes_core)
     vx_s = xsec_speed(topo, rho[None, 1:], v[None, 1:])[0]
     vx_o = xsec_speed(topo, day.rho[None, 1:], day.v[None, 1:])[0]
     waves = {}
     for name, vx in (("data", vx_o), ("simulation", vx_s)):
-        waves[name] = fw.wave_stats_np(vx, day.d_s)
-        waves[name]["wave_speed_kmh"] = fw.wave_speed_np(vx, day.d_s, topo.xsec_m)
+        waves[name] = core.wave_stats_np(vx, day.d_s)
+        waves[name]["wave_speed_kmh"] = core.wave_speed_np(vx, day.d_s, topo.xsec_m)
     scale = (float(day.v[1:, li].max()), float(day.rho[1:, li].max()), float((day.rho * day.v)[1:, li].max()))
     full = batch([day.window(0, day.K)])
     # e5 = float(eq5(topo, full, torch.tensor(rho)[None], torch.tensor(v)[None], scale))
@@ -1512,7 +1502,7 @@ def report_day(topo, lp, day: LaneDay, x, label: str) -> dict:
 
 
 def calibrate_road(args, road: str):
-    # configs = [json.load(open(os.path.join(net.CONFIG_DIR, f"{d}.json"))) for d in args.days]
+    # configs = [json.load(open(os.path.join(core.CONFIG_DIR, f"{d}.json"))) for d in args.days]
     configs = [json.load(open(day_config_path(d))) for d in args.days]
     d_s = float(configs[0]["road_data"][road]["time_step"])
     topo = LaneTopology(configs[0], road, d_s)
@@ -1528,11 +1518,11 @@ def calibrate_road(args, road: str):
     print(f"road {road}: {topo.C} lane cells ({len(topo.loss_idx)} interior mainline), {len(topo.pa)} lane pairs, "
           f"{len(topo.m_e)} mandatory pair-directions, {len(topo.stations)} stations, on-ramps {topo.onramps}; "
           f"{len(days)} days x {days[0].K} steps of {d_s:g} s", flush=True)
-    warm = net.pick_warm_start([args.init_from_lanes], road) if args.init_from_lanes else None
+    warm = core.pick_warm_start([args.init_from_lanes], road) if args.init_from_lanes else None
     if warm:
         x0 = initial_from_lane_result(lp, topo, warm)
     else:
-        merged = net.pick_warm_start([args.init_from], road) if args.init_from else None
+        merged = core.pick_warm_start([args.init_from], road) if args.init_from else None
         x0 = initial_from_lane_merged(topo, lp, merged, args.rate_init, args.rho_max_init)
     if args.block_cells > 1:
         lp.blocks = cell_blocks(topo, args.block_cells)
@@ -1607,7 +1597,7 @@ def calibrate_roads_shared(args, roads) -> dict:
     and ramp cells, lane-change rates and merge delta stay per cell / per road. Checkpoints and
     results are written per road in calibrate_road()'s exact formats (every main-lane cell carries
     the shared values); the checkpoints' losses are the joint loss (mean over roads)."""
-    # configs = [json.load(open(os.path.join(net.CONFIG_DIR, f"{d}.json"))) for d in args.days]
+    # configs = [json.load(open(os.path.join(core.CONFIG_DIR, f"{d}.json"))) for d in args.days]
     configs = [json.load(open(day_config_path(d))) for d in args.days]
     topos, lps, days_by_road, x0s, ck_roots = [], [], [], [], []
     for road in roads:
@@ -1624,11 +1614,11 @@ def calibrate_roads_shared(args, roads) -> dict:
         print(f"road {road}: {topo.C} lane cells ({len(topo.loss_idx)} interior mainline, {n_main} main-lane cells "
               f"shared), {len(topo.pa)} lane pairs, {len(topo.m_e)} mandatory pair-directions, {len(topo.stations)} "
               f"stations, on-ramps {topo.onramps}; {len(days)} days x {days[0].K} steps of {d_s:g} s", flush=True)
-        warm = net.pick_warm_start([args.init_from_lanes], road) if args.init_from_lanes else None
+        warm = core.pick_warm_start([args.init_from_lanes], road) if args.init_from_lanes else None
         if warm:
             x0 = initial_from_lane_result(lp, topo, warm)
         else:
-            merged = net.pick_warm_start([args.init_from], road) if args.init_from else None
+            merged = core.pick_warm_start([args.init_from], road) if args.init_from else None
             x0 = initial_from_lane_merged(topo, lp, merged, args.rate_init, args.rho_max_init)
         ck_root = os.path.join(args.output_dir, "checkpoints", f"road{road}")
         os.makedirs(ck_root, exist_ok=True)
