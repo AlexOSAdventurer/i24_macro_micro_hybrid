@@ -20,7 +20,7 @@ Standalone (requires a pickled Simulation at demo_sim.pickle)::
     python sim_demo.py
 """
 from __future__ import annotations
-import sim_calibration_metanet
+# import sim_calibration_metanet   (unused; archived to archive/metanet/ in the 2026-12-28 METANET refactor)
 from simulation import Simulation, RolloutRenderer, GroundTruthStore, I24WestAndEastNetworkCollapsed, METANETModel, METANETParams, TriangularFD
 from rollout_store import RolloutStore
 from fd_params import canonical_params
