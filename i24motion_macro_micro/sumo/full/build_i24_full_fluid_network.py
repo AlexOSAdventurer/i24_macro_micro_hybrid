@@ -33,6 +33,11 @@ Layout
   lane-change rate from ``fd_params.py``, the same calibration the 1-mile
   network files, couplers and RL use. Calibrating ramps separately is a
   macro-model question.
+* Auxiliary-lane cells (mainline lanes that end inside the network) carry a
+  ``mandatory`` lane-change model: speed incentive plus a term that empties the
+  lane before a lane drop, or brings it to the ramp's exit share before an
+  off-ramp. Off-ramp cells get their ``exit_probability`` later, from data
+  (simulation_dataset_full.py, stage ``exit_probability``).
 
 A sidecar ``network_meta.json`` records, per road, its SUMO edges with their s
 ranges (the s <-> (edge, pos) map a SUMO coupler needs), the junction cell
@@ -275,6 +280,8 @@ def main() -> None:
     p.add_argument("--output", default=os.path.join(DEFAULT_OUT_DIR, "network.json"))
     p.add_argument("--meta-output", default=os.path.join(DEFAULT_OUT_DIR, "network_meta.json"))
     p.add_argument("--network-id", default="i24_full_corridor_network")
+    p.add_argument("--mandatory-min-distance", type=float, default=50.0,
+                   help="MandatoryLaneChange floor on the distance to the lane end (m); one cell by default")
     args = p.parse_args()
 
     net = SumoNet(args.net)
@@ -489,6 +496,40 @@ def main() -> None:
                                          ("sink" if k in snk else
                                           ",".join(sorted({f"{x[0]}:{cells[tuple(x)]['lane']}" for x in c["outflow_connections"]}))))
 
+    # Mainline lanes that end inside the network (auxiliary lanes) change lanes
+    # under simulation.MandatoryLaneChange: "drop" where the lane merges into
+    # its neighbour, "exit" where it ends in an off-ramp (the target then comes
+    # from that ramp's exit_probability, which simulation_dataset_full.py's
+    # exit_probability stage estimates from data). Off-ramp cells carry no
+    # exit_probability here, so until that stage runs the diverge split and the
+    # exit target stay off.
+    mandatory_counts = defaultdict(int)
+    for k, c in cells.items():
+        if roads[k[0]].kind != "mainline":
+            continue
+        ends_in = cell_extra[k]["lane_ends_in"]
+        if ends_in == "sink":
+            continue
+        targets = ends_in.split(",")
+        if len(targets) != 1:
+            raise SystemExit(f"cell {k[1]}: lane ends in several places {targets}; no single mandatory target")
+        t_road = targets[0].split(":", 1)[0]
+        if t_road == k[0]:
+            kind, exit_road = "drop", None
+        elif roads[t_road].kind == "off_ramp":
+            kind, exit_road = "exit", t_road
+        else:
+            raise SystemExit(f"cell {k[1]}: lane ends in {targets[0]}, neither a lane of its road nor an off-ramp")
+        c["lane_change_model"] = {
+            "type": "mandatory",
+            "lambda_lc": c["lane_change_model"]["lambda_lc"],
+            "lane_end_s": round(c["end_s"] + cell_extra[k]["dist_to_lane_end_m"], 3),
+            "lane_end": kind,
+            "exit_road": exit_road,
+            "min_distance_m": args.mandatory_min_distance,
+        }
+        mandatory_counts[(k[0], kind, exit_road)] += 1
+
     # ---- write ---- #
     network = {"network_id": args.network_id, "roads": {}}
     for rid, rb in roads.items():
@@ -541,6 +582,9 @@ def main() -> None:
     print(f"sources: {len(src)} cells, sinks: {len(snk)} cells; cross-lane/road connections: {len(cross_log)}")
     for line in cross_log:
         print("   ", line)
+    print("mandatory lane-change cells:")
+    for (rid, kind, exit_road), n in sorted(mandatory_counts.items(), key=lambda kv: (kv[0][0], kv[0][1], str(kv[0][2]))):
+        print(f"    road {rid}: {n} cells, lane {kind}" + (f" into {exit_road}" if exit_road else ""))
     print(f"wrote {args.meta_output}")
 
 

@@ -25,17 +25,25 @@ Stages, in order (``--stages``):
    also writes METANET parameters per collapsed cell into
    network_metanet_meta.json (``metanet_params_per_cell``) when a calibration has
    been promoted to metanet_params_full.json (see metanet_params_full.py).
-2. ``preprocess``: raw I-24 MOTION JSON -> per-road trajectory parquet parts in
-   ``preprocessing_data_full/<day>/road_data/`` (replaces
+2. ``download`` (live-database days only, i.e. configs with a
+   ``storage_locations.mongodb`` block): the day's MongoDB collection ->
+   ``<preprocessing_data>/trajectories.parquet`` (as mongodb_data/download_test.py).
+   Needs the connection string in $I24_MONGODB_URI; skipped when the file
+   exists (``--redownload``). Configs come from ``new-day`` (config_full/2026/).
+   ``preprocess``: raw I-24 MOTION JSON (INCEPTION) or that parquet -> per-road
+   trajectory parquet parts in ``<preprocessing_data>/road_data/`` (replaces
    process_i24_motion_data.py). Records are streamed, never loaded whole.
 3. ``micro``: the parts, cut to the time window and road extents, sorted.
 4. ``macro_raw``: Edie boxes (one network cell x ``time_step``) per lane, in one
    DuckDB query per road (replaces I24MotionMacro.create_raw_macro_data).
 5. ``macro``: ASM smoothing per contiguous lane segment, written as macro.parquet.
 6. ``macro_metanet``: lane-collapsed macro data.
-7. ``exit_probability``: per off-ramp, the share of vehicles at the mainline
-   station before its gore that exit (seen on the ramp or in an exit-only lane
-   there), from micro.parquet, written as ``exit_probability`` on the ramp's cells in
+7. ``exit_probability``: per off-ramp, the share of the mainline flow before its
+   gore that exits. Default (``--exit-method mainline``): from the mainline ASM
+   balance across the gore (macro.parquet; run after ``macro``). ``--exit-method ids``
+   (the original): distinct vehicles exiting (seen on the ramp or in an exit-only lane
+   there) over those at the station before the gore, from micro.parquet; under-counts
+   exits on fragmented live tracks. Written as ``exit_probability`` on the ramp's cells in
    network.json and network_metanet.json (diverge split + mandatory lane
    changing in simulation.py). Re-run it after ``network``, which rewrites
    network.json without it.
@@ -51,6 +59,28 @@ Stages, in order (``--stages``):
    ``metanet_segments.time_step`` (5 s) as macro_metanet_segments.parquet:
    mainline overlap-weighted from macro_metanet.parquet, ramp cells from the
    trajectories' vehicle counts (``source`` column says which).
+10. ``macro_corrected`` (optional, only when named; needs ``--correction <table.json>``
+   from ``density_correction_full.py estimate``): a DERIVED day with the mainline
+   densities corrected for undercounting, rho x g(v) x c[station] (speeds unchanged),
+   fitted from vehicle conservation alone (see density_correction_full.py). Writes
+   ``<simulation_dataset>_dc/`` -- corrected macro.parquet, copies of network.json and
+   network_metanet.json with the exit probabilities re-estimated from the corrected
+   flows, relative symlinks to micro.parquet and the meta files (macro_metanet and the
+   segment files are not carried over: they would be uncorrected) -- and the derived
+   config ``<config>_dc.json`` next to the original, so ``--days <day>_dc`` in the lanes
+   calibrator uses it (its mainline ramp demand then also comes from the corrected
+   field). Building a derived config re-runs only exit_probability; rebuild it from the
+   original config's macro_corrected stage.
+11. ``metanet_lanes`` (optional, only when named; hours per day and road): the day's own
+   per-lane METANET calibration, cb114's recipe (METANET_LANES_FLAGS) run by
+   sim_calibration_metanet_lanes_full_forward.py on that day alone, for the roads in
+   ``--metanet-roads`` (default 2). Runs on the density-corrected day: given the original
+   config it uses ``<config>_dc.json`` (run macro_corrected first). Writes into
+   ``<simulation_dataset>_dc/``: the calibrator's run folder ``metanet_lanes/`` (checkpoints,
+   result JSON, ``road<R>.log``), the final parameters ``metanet_lanes_road<R>.json`` (its
+   checkpoints/road<R>/best.json, the format the demos' result_files and --metanet-road2 take)
+   and ``metanet_lanes_road<R>_meta.json`` (command, recipe, parameter bounds, run time). A road
+   with a result or a started run is skipped; ``--recalibrate`` deletes its run and starts over.
 
 How trajectory samples are mapped onto the network
 ---------------------------------------------------
@@ -59,6 +89,9 @@ How trajectory samples are mapped onto the network
   point is projected onto the mainline road's left (median) border, which is
   what the network's s is measured along. Precomputed as a dense MM -> s table.
   The old pipeline's linear MM*5280 ft is off by up to 150 m along this corridor.
+  The live database (2026 data) has a different x origin; its x is shifted by
+  LIVE_DB_X_OFFSET_FT (300,952 ft = 57 mi - 8 ft) into this frame first.
+  Its y frame is INCEPTION's.
 * Lateral, mainline: the data's own 12 ft lane bands of |y|, as before:
   [12,24) ft -> lane -1 ... [48,60) -> -4, and [60,72) -> -5 where the network
   has lane -5 at that s. ``t = -(|y| - 12 ft)`` in metres, as before.
@@ -85,7 +118,9 @@ Differences from the 1-mile macro pipeline (deliberate)
 * A cell with no data anywhere in its ASM kernel window gets density 0 and the
   free-flow speed (fd_params.CANONICAL_FD_PARAMS["v_f"]), not speed 0.
 * Outages are given in mile markers (``outage_locations_mm``) and converted to s,
-  so they survive changes to the network geometry.
+  so they survive changes to the network geometry. Besides westbound's no-sample
+  stretch they cover camera hand-off gaps, where broken tracks leave the raw Edie
+  boxes 15-50% short (write_configs has the list and how it was found).
 
 Usage::
 
@@ -93,6 +128,21 @@ Usage::
     python simulation_dataset_full.py write-configs --cell-length 50 --time-step 2.0
     python simulation_dataset_full.py build                # every config_full/*.json, all stages
     python simulation_dataset_full.py build --configs config_full/2022-11-30.json --stages macro_raw macro
+
+    # live database (2026 data); export I24_MONGODB_URI first
+    python simulation_dataset_full.py new-day 2026-12-08                 # -> config_full/2026/2026-12-08.json
+    python simulation_dataset_full.py build --configs config_full/2026/2026-12-08.json
+
+    # density-corrected derived days (stage 10): fit the table once, then derive each day
+    python density_correction_full.py estimate --days 2026-12-02 2026-12-03 2026-12-04 2026-12-07 2026-12-08 \\
+        --roads 2 --out config_full/2026/density_correction.json
+    python simulation_dataset_full.py build --configs config_full/2026/2026-12-02.json \\
+        --stages macro_corrected --correction config_full/2026/density_correction.json
+    # -> config_full/2026/2026-12-02_dc.json; calibrate with --days 2026-12-02_dc ...
+
+    # the day's per-lane METANET calibration (stage 11, ~8 h per road) -> simulation_dataset_full/2026/
+    # 2026-12-02_dc/metanet_lanes_road2.json; one process per day runs the days in parallel
+    python simulation_dataset_full.py build --configs config_full/2026/2026-12-02_dc.json --stages metanet_lanes
 """
 from __future__ import annotations
 
@@ -122,8 +172,36 @@ FT = 0.3048
 MILE_FT = 5280.0
 LANE_BAND_FT = 12.0
 MAINLINE_ROAD = {"eb": "1", "wb": "2"}
-STAGES = ["network", "network_metanet", "preprocess", "micro", "macro_raw", "macro", "macro_metanet",
+STAGES = ["network", "network_metanet", "download", "preprocess", "micro", "macro_raw", "macro", "macro_metanet",
           "exit_probability", "network_metanet_segments", "macro_metanet_segments"]
+# Stages that only run when named (--stages), never by default: macro_corrected needs --correction.
+# OPTIONAL_STAGES = ["macro_corrected"]
+# metanet_lanes (stage 11) takes hours per day and road.
+OPTIONAL_STAGES = ["macro_corrected", "metanet_lanes"]
+# A derived (density-corrected) dataset only re-runs these; everything else comes from its original config.
+# DERIVED_STAGES = {"exit_probability"}
+DERIVED_STAGES = {"exit_probability", "metanet_lanes"}
+# --- Stage 11, metanet_lanes: the per-lane METANET calibration of one day, stored in its dataset --- #
+METANET_LANES_CALIBRATOR = os.path.join(HERE, "sim_calibration_metanet_lanes_full_forward.py")
+# cb114's recipe (run_data/lanes_eq5_noshared_road2_lr0.01_it30000_live_rampmainline_exitml_bptt15_block4_
+# codebounds114, 2026-12-02_dc, ~7.7 h): 06:25-08:55 (live time_origin 05:30), origin queues, ramp demand from
+# the mainline, 10 x 15-minute windows, 15-min truncated BPTT, Adam lr 0.0025 for 200k steps, eq. (5) loss,
+# divergence recovery at 1000 x the stage's best -- all from its result JSON. Not recorded there and taken
+# from its sibling runs (cb67 etc.): no spike skipping, cosine decay to 0.1 x lr, no early stop. The parameter
+# BOUNDS are not flags: they are sim_calibration_metanet_full.BOUNDS plus the lanes calibrator's rho_max
+# (110-150), as they stand when the stage runs (cb114's: tau 5-60 s, eta 5-90, kappa 1-100, v_f 80-130,
+# rho_c 15-40, alpha 1-3); the stage records them in the sidecar.
+METANET_LANES_FLAGS = ["--offset", "3300", "--hours", "2.5", "--origin-queue", "--ramp-demand", "mainline",
+                       "--window-minutes", "15", "--bptt-minutes", "15", "--lr", "0.0025", "--iters", "200000",
+                       "--lr-min-frac", "0.1", "--spike-factor", "0", "--patience", "0", "--diverge-factor", "1000",
+                       "--block-cells", "1", "--loss", "original", "--backend", "jax", "--threads", "1"]
+METANET_LANES_DIR = "metanet_lanes"                          # the calibrator's run folder inside the dataset
+METANET_LANES_RESULT = "metanet_lanes_road{road}.json"       # the final parameters (checkpoints/road<R>/best.json)
+METANET_LANES_SIDECAR = "metanet_lanes_road{road}_meta.json"  # how they were made
+DERIVED_SUFFIX = "_dc"
+# exit_probability --exit-method mainline: above this share of clipped (negative) 1-min balances the gore's
+# ASM is not trusted and the ramp keeps the ids ratio
+EXIT_MAINLINE_MAX_CLIPPED = 0.25
 # Network METANET segment grid (metanet_segments_full.py), used when a config has no
 # "metanet_segments" block (configs written before it).
 # DEFAULT_METANET_SEGMENTS = {"segment_length": 200.0, "time_step": 5.0}
@@ -134,12 +212,35 @@ DEFAULT_CONFIG_SOURCE = os.path.join(HERE, "config")
 DEFAULT_CONFIG_FULL = os.path.join(HERE, "config_full")
 FLUID_GENERATOR = os.path.join(SUMO_FULL, "build_i24_full_fluid_network.py")
 
+# --- Live I-24 MOTION database (2026 data) --- #
+DEFAULT_CONFIG_FULL_2026 = os.path.join(DEFAULT_CONFIG_FULL, "2026")
+DEFAULT_TEMPLATE_2026 = os.path.join(DEFAULT_CONFIG_FULL_2026, "template.json")
+# Connection string (it holds the password, so it is never written to a file here):
+#   export I24_MONGODB_URI='mongodb://<user>:<password>@<host>/?directConnection=true'
+MONGODB_URI_ENV = "I24_MONGODB_URI"
+LOCAL_TZ = "America/Chicago"
+# File the download stage writes into the day's preprocessing folder.
+TRAJECTORIES_PARQUET = "trajectories.parquet"
+# The live database's x has a different origin than INCEPTION's (where x/5280 is the
+# mile marker); y is unchanged. x_old = x_new + 300,952 ft (57 mi - 8 ft, exact). x
+# increases eastbound in both frames. (A first estimate, from aligning the ramp/auxiliary
+# lane profile along x against an INCEPTION sample, gave 57 mi +- a few hundred ft.)
+# A config can override it with storage_locations.mongodb.x_offset_ft.
+LIVE_DB_X_OFFSET_FT = 56.9984848485 * MILE_FT
+MONGODB_DOWNLOAD_BATCH = 50_000
+# Run catalogue (database, collection) mapping a day to its trajectories collection,
+# and the processing batch whose runs are used (see find_day_collection).
+MONGODB_CATALOG = ("batch_config", "batch1")
+MONGODB_BATCH = "new_sys_9node_exclude_vn7"
+MONGODB_FIELDS = ("coarse_vehicle_class", "direction", "first_timestamp", "last_timestamp", "timestamp",
+                  "height", "length", "width", "starting_x", "ending_x", "x_position", "y_position")
+
 
 # --------------------------------------------------------------------------- #
 # Configs
 # --------------------------------------------------------------------------- #
 def write_config_files(source_folder: str = DEFAULT_CONFIG_SOURCE, out_folder: str = DEFAULT_CONFIG_FULL,
-                       cell_length: float = 50.0, time_step: Optional[float] = None) -> None:
+                       cell_length: float = 50.0, time_step: Optional[float] = None, mvt_outages: Optional[bool] = True) -> None:
     """config/<day>.json -> config_full/<day>.json for the full-corridor network.
 
     The time window comes from the 1-mile config of the same day; road data
@@ -195,7 +296,27 @@ def write_config_files(source_folder: str = DEFAULT_CONFIG_SOURCE, out_folder: s
             road_data[rid] = entry
         # Interior data outage found by sumo/full/evaluate_i24_full_network.py on a
         # 10-day sample: westbound MM ~61.20-61.25 has almost no samples on any day.
-        road_data["2"]["outage_locations_mm"] = [[61.20, 61.25]]
+        # road_data["2"]["outage_locations_mm"] = [[61.20, 61.25]]
+        # Camera hand-off gaps (claude_debug_junk_folder/handoff_dip_scan.py, all 10 days,
+        # 06:20-09:50): 100 m cells whose raw Edie flow dips 15-50% below BOTH neighbouring
+        # stretches on >= 4 days (traffic is conserved, so a local dip is a measurement
+        # hole: tracks break before the cell and resume after it, leaving few samples
+        # inside), at the same mile markers in both directions. Unmarked, ASM averages
+        # each hole into ~500 m of neighbours and the calibration sees a road that loses
+        # and regains ~10% of its vehicles (westbound's entrance: B's growing origin
+        # queue). Marked as outages, ASM fills them from their neighbours instead.
+        # Westbound 61.14-61.29 widens the old 61.20-61.25, which missed the worst cell
+        # (52% low on all 10 days).
+        # road_data["2"]["outage_locations_mm"] = [[62.28, 62.48], [61.14, 61.29], [60.85, 60.95],
+        #                                          [60.05, 60.13], [59.75, 59.83]]
+        # Westbound's entrance gap starts upstream of its flagged cells: trajectory crossings
+        # are already short at 300-500 m, and with [62.28, 62.48] a ~5.5% flow deficit stayed
+        # at segments 3-5 (entrance_flow_balance.py). Widened upstream to 300 m (MM 62.60).
+        if mvt_outages:
+            road_data["2"]["outage_locations_mm"] = [[62.28, 62.60], [61.14, 61.29], [60.85, 60.95],
+                                                    [60.05, 60.13], [59.75, 59.83]]
+            road_data["1"]["outage_locations_mm"] = [[62.35, 62.48], [61.63, 61.72], [61.22, 61.30],
+                                                    [60.78, 61.04]]
         config = {
             "time_origin": src["time_origin"],
             "time_length": src["time_length"],
@@ -227,6 +348,88 @@ def write_config_files(source_folder: str = DEFAULT_CONFIG_SOURCE, out_folder: s
         with open(out, "w") as h:
             json.dump(config, h, indent=4)
         print(f"wrote {out}")
+
+
+def _mongo_client():
+    from pymongo import MongoClient
+    uri = os.environ.get(MONGODB_URI_ENV)
+    if not uri:
+        raise SystemExit(f"set {MONGODB_URI_ENV} to the I-24 MOTION MongoDB connection string "
+                         f"(mongodb://<user>:<password>@<host>/?directConnection=true)")
+    return MongoClient(uri, serverSelectionTimeoutMS=5000)
+
+
+def find_day_collection(day: str, database: str = "trajectories", batch: str = MONGODB_BATCH) -> str:
+    """The ``database`` collection holding ``day`` (YYYY-MM-DD).
+
+    The run catalogue is MONGODB_CATALOG (database, collection): one record per
+    processing run, with ``batch``, ``start_time`` and ``end_time`` (epoch s). The
+    record of the ``batch`` run whose start and end both fall on ``day`` (local
+    time) has an ``_id`` that is the name of that day's collection in ``database``.
+    Exactly one such record must exist; otherwise pass the collection explicitly.
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(LOCAL_TZ)
+
+    def local_day(t) -> str:
+        return datetime.fromtimestamp(float(t), tz).date().isoformat()
+
+    catalog_db, catalog_coll = MONGODB_CATALOG
+    with _mongo_client() as client:
+        runs = client[catalog_db][catalog_coll].find({"batch": batch}, {"_id": 1, "start_time": 1, "end_time": 1})
+        matches = sorted(str(r["_id"]) for r in runs
+                         if r.get("start_time") is not None and r.get("end_time") is not None
+                         and local_day(r["start_time"]) == day and local_day(r["end_time"]) == day)
+        if len(matches) == 1 and matches[0] not in client[database].list_collection_names():
+            raise SystemExit(f"{catalog_db}.{catalog_coll} names {matches[0]} for {day}, "
+                             f"but {database} has no such collection")
+    if len(matches) != 1:
+        raise SystemExit(f"{catalog_db}.{catalog_coll}: {len(matches)} '{batch}' runs on {day} ({matches}); "
+                         f"pass --collection")
+    return matches[0]
+
+
+def write_day_config(day: str, collection: Optional[str] = None, template_path: str = DEFAULT_TEMPLATE_2026,
+                     out_folder: str = DEFAULT_CONFIG_FULL_2026, force: bool = False) -> str:
+    """config_full/2026/template.json -> <out_folder>/<day>.json for one live-database day.
+
+    Copies the template and changes only what is per day: every time_origin moves
+    to ``day`` at the template's local time of day (DST-safe), the MongoDB
+    collection (looked up from the day when not given), and the storage folders
+    (``preprocessing_data_full/<year>/<day>/``, ``simulation_dataset_full/<year>/<day>/``).
+    The template's ``source_data`` is dropped: with a ``storage_locations.mongodb``
+    block the preprocess stage reads the download stage's parquet instead.
+    """
+    from datetime import date, datetime, time as dtime
+    from zoneinfo import ZoneInfo
+    out = os.path.join(out_folder, f"{day}.json")
+    if os.path.exists(out) and not force:
+        raise SystemExit(f"{out} exists; pass --force to overwrite it")
+    with open(template_path) as h:
+        config = json.load(h)
+    if "mongodb" not in config.get("storage_locations", {}):
+        raise SystemExit(f"{template_path} has no storage_locations.mongodb block")
+    tz = ZoneInfo(LOCAL_TZ)
+    t_local = datetime.fromtimestamp(config["time_origin"], tz)
+    start = datetime.combine(date.fromisoformat(day), dtime(t_local.hour, t_local.minute, t_local.second), tz)
+    t0 = float(start.timestamp())
+    config["time_origin"] = t0
+    for r in config["road_data"].values():
+        r["time_origin"] = t0
+    mongodb = config["storage_locations"]["mongodb"]
+    mongodb["collection_name"] = collection or find_day_collection(day, mongodb["database"],
+                                                                   mongodb.get("batch", MONGODB_BATCH))
+    year = day[:4]
+    config["storage_locations"]["preprocessing_data"] = f"preprocessing_data_full/{year}/{day}/"
+    config["storage_locations"]["simulation_dataset"] = f"simulation_dataset_full/{year}/{day}/"
+    config.pop("source_data", None)
+    os.makedirs(out_folder, exist_ok=True)
+    with open(out, "w") as h:
+        json.dump(config, h, indent=4)
+    print(f"wrote {out}: {start.isoformat()} + {config['time_length']:.0f} s, "
+          f"collection {mongodb['collection_name']}")
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -369,25 +572,36 @@ class CorridorGeometry:
 # --------------------------------------------------------------------------- #
 # Preprocessing worker (raw JSON -> per-road parquet parts)
 # --------------------------------------------------------------------------- #
-def _preprocess_worker(job):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
+class _RoadPartWriter:
+    """Buffers trajectory samples (x, y in the INCEPTION frame, feet), classifies
+    them onto the network and appends them to per-road parquet parts
+    ``road<rid>_part<part>.parquet``. Shared by both preprocessing workers."""
+    COLUMNS = ("time", "x", "y", "id", "class", "length", "width", "height")
 
-    (raw_path, offsets, size, first, last, geometry_args, out_dir, part, flush_points) = job
-    geom = CorridorGeometry(*geometry_args)
-    writers = {}
-    buf = {k: [] for k in ("time", "x", "y", "id", "class", "length", "width", "height")}
-    n_buf = 0
-    stats = {"records": 0, "samples": 0, "kept": 0}
+    def __init__(self, geom: "CorridorGeometry", out_dir: str, part: int, flush_points: int):
+        self.geom, self.out_dir, self.part, self.flush_points = geom, out_dir, part, flush_points
+        self.writers = {}
+        self.buf = {k: [] for k in self.COLUMNS}
+        self.n_buf = 0
+        self.stats = {"records": 0, "samples": 0, "kept": 0}
 
-    def flush():
-        nonlocal n_buf
-        if not n_buf:
+    def add(self, n: int, **cols):
+        for k in self.COLUMNS:
+            self.buf[k].append(cols[k])
+        self.n_buf += n
+        if self.n_buf >= self.flush_points:
+            self.flush()
+
+    def flush(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        if not self.n_buf:
             return
-        cols = {k: np.concatenate(v) for k, v in buf.items()}
+        geom = self.geom
+        cols = {k: np.concatenate(v) for k, v in self.buf.items()}
         road, s, lane, t = geom.classify(cols["x"], cols["y"])
         keep = road >= 0
-        stats["kept"] += int(keep.sum())
+        self.stats["kept"] += int(keep.sum())
         for r_idx in np.unique(road[keep]):
             m = road == r_idx
             rid = geom.road_ids[int(r_idx)]
@@ -397,39 +611,106 @@ def _preprocess_worker(job):
                 "s": s[m], "t": t[m], "lane": lane[m],
                 "road_id": pa.DictionaryArray.from_arrays(pa.array(np.zeros(int(m.sum()), dtype=np.int32)), pa.array([rid])),
             })
-            if rid not in writers:
-                writers[rid] = pq.ParquetWriter(os.path.join(out_dir, f"road{rid}_part{part}.parquet"), table.schema,
-                                                compression="zstd")
-            writers[rid].write_table(table)
-        for v in buf.values():
+            if rid not in self.writers:
+                self.writers[rid] = pq.ParquetWriter(
+                    os.path.join(self.out_dir, f"road{rid}_part{self.part}.parquet"), table.schema, compression="zstd")
+            self.writers[rid].write_table(table)
+        for v in self.buf.values():
             v.clear()
-        n_buf = 0
+        self.n_buf = 0
 
+    def close(self) -> dict:
+        self.flush()
+        for w in self.writers.values():
+            w.close()
+        return self.stats
+
+
+def _preprocess_worker(job):
+    """Raw INCEPTION day file (one JSON array) -> per-road parts."""
+    (raw_path, offsets, size, first, last, geometry_args, out_dir, part, flush_points) = job
+    out = _RoadPartWriter(CorridorGeometry(*geometry_args), out_dir, part, flush_points)
     with open(raw_path, "rb") as fh:
         for i in range(first, last):
             rec = read_record(fh, offsets[i], offsets[i + 1] if i + 1 < len(offsets) else size)
             x = np.asarray(rec["x_position"], dtype=np.float64)
             n = len(x)
-            stats["records"] += 1
-            stats["samples"] += n
+            out.stats["records"] += 1
+            out.stats["samples"] += n
             if not n:
                 continue
-            buf["time"].append(np.asarray(rec["timestamp"], dtype=np.float64))
-            buf["x"].append(x)
-            buf["y"].append(np.asarray(rec["y_position"], dtype=np.float64))
-            # Same running id as process_i24_motion_data.py: 1-based record index in the day file.
-            buf["id"].append(np.full(n, i + 1, dtype=np.int64))
-            buf["class"].append(np.full(n, int(rec["coarse_vehicle_class"]), dtype=np.int64))
-            buf["length"].append(np.full(n, float(rec["length"])))
-            buf["width"].append(np.full(n, float(rec["width"])))
-            buf["height"].append(np.full(n, float(rec["height"])))
-            n_buf += n
-            if n_buf >= flush_points:
-                flush()
-    flush()
-    for w in writers.values():
-        w.close()
-    return stats
+            out.add(n,
+                    time=np.asarray(rec["timestamp"], dtype=np.float64),
+                    x=x,
+                    y=np.asarray(rec["y_position"], dtype=np.float64),
+                    # Same running id as process_i24_motion_data.py: 1-based record index in the day file.
+                    id=np.full(n, i + 1, dtype=np.int64),
+                    **{"class": np.full(n, int(rec["coarse_vehicle_class"]), dtype=np.int64)},
+                    length=np.full(n, float(rec["length"])),
+                    width=np.full(n, float(rec["width"])),
+                    height=np.full(n, float(rec["height"])))
+    return out.close()
+
+
+def _per_row_median(lists) -> np.ndarray:
+    """Median of each row of a pyarrow list column (NaN for empty or null rows)."""
+    import pyarrow.compute as pc
+    lens = pc.fill_null(pc.list_value_length(lists), 0).to_numpy(zero_copy_only=False).astype(np.int64)
+    flat = pc.list_flatten(lists).to_numpy(zero_copy_only=False).astype(np.float64)
+    out = np.full(len(lens), np.nan)
+    for k, chunk in enumerate(np.split(flat, np.cumsum(lens)[:-1])):
+        if len(chunk):
+            out[k] = np.median(chunk)
+    return out
+
+
+def _preprocess_parquet_worker(job):
+    """Live-database day parquet (download stage) -> per-road parts.
+
+    Differences from the INCEPTION records, handled here so classify() sees the
+    INCEPTION frame:
+    * x has a different origin: ``x_offset_ft`` is added (see LIVE_DB_X_OFFSET_FT).
+      y is unchanged (EB negative, WB positive, |y| < 12 ft undefined).
+    * length/width/height are per-sample lists, not one value per vehicle; each
+      vehicle gets the median of its own samples so it keeps one size, as before.
+    * The id is the 1-based row index in the parquet (rows are in download order),
+      the counterpart of the record index used for the JSON files.
+    """
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    (pq_path, row_groups, row_starts, x_offset_ft, geometry_args, out_dir, part, flush_points) = job
+    out = _RoadPartWriter(CorridorGeometry(*geometry_args), out_dir, part, flush_points)
+    pf = pq.ParquetFile(pq_path)
+    cols = ["coarse_vehicle_class", "timestamp", "x_position", "y_position", "length", "width", "height"]
+
+    def flat(col):
+        return pc.list_flatten(col).to_numpy(zero_copy_only=False).astype(np.float64)
+
+    for g, row0 in zip(row_groups, row_starts):
+        tbl = pf.read_row_group(g, columns=cols)
+        lens = pc.fill_null(pc.list_value_length(tbl["x_position"]), 0).to_numpy(zero_copy_only=False).astype(np.int64)
+        for c in ("timestamp", "y_position"):
+            other = pc.fill_null(pc.list_value_length(tbl[c]), 0).to_numpy(zero_copy_only=False)
+            if not np.array_equal(other, lens):
+                raise ValueError(f"{pq_path} row group {g}: {c} and x_position lengths differ")
+        out.stats["records"] += tbl.num_rows
+        out.stats["samples"] += int(lens.sum())
+        ids = row0 + 1 + np.arange(tbl.num_rows, dtype=np.int64)
+        n = int(lens.sum())
+        if not n:
+            continue
+        out.add(n,
+                time=flat(tbl["timestamp"]),
+                x=flat(tbl["x_position"]) + x_offset_ft,
+                y=flat(tbl["y_position"]),
+                id=np.repeat(ids, lens),
+                **{"class": np.repeat(tbl["coarse_vehicle_class"].to_numpy(zero_copy_only=False).astype(np.int64),
+                                      lens)},
+                length=np.repeat(_per_row_median(tbl["length"]), lens),
+                width=np.repeat(_per_row_median(tbl["width"]), lens),
+                height=np.repeat(_per_row_median(tbl["height"]), lens))
+    return out.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -455,6 +736,10 @@ class I24SimulationDataFull:
         self.micro_final_path = os.path.join(self.simulation_path, "micro.parquet")
         self.macro_final_path = os.path.join(self.simulation_path, "macro.parquet")
         self.macro_metanet_path = os.path.join(self.simulation_path, "macro_metanet.parquet")
+        # Live-database days: the download stage writes the day's trajectories here and
+        # the preprocess stage reads them instead of config["source_data"].
+        self.mongodb = self.config["storage_locations"].get("mongodb")
+        self.trajectories_path = os.path.join(self.preprocessing_path, TRAJECTORIES_PARQUET)
         for p in (self.simulation_path, self.road_data_path, self.macro_work_path):
             os.makedirs(p, exist_ok=True)
 
@@ -568,11 +853,68 @@ class I24SimulationDataFull:
         #                "lanes_per_cell": lanes_per_cell}, h, indent=2)
 
     # ---------------- 2. preprocessing ---------------- #
+    # ---------------- 2a. download (live database) ---------------- #
+    def download_trajectories(self, redownload: bool = False, limit_records: Optional[int] = None):
+        """MongoDB collection -> <preprocessing_data>/trajectories.parquet, as in
+        mongodb_data/download_test.py: server-side projection, explicit schema,
+        streamed in batches. Skipped when the file exists (``--redownload`` to force)
+        and for configs without a storage_locations.mongodb block. Written to a
+        temporary name first, so an interrupted download is never mistaken for a
+        complete one."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        if not self.mongodb:
+            print("no storage_locations.mongodb in the config: nothing to download", flush=True)
+            return
+        if os.path.exists(self.trajectories_path) and not redownload:
+            print(f"{self.trajectories_path} exists; skipping (--redownload to fetch it again)", flush=True)
+            return
+        list_f64 = pa.list_(pa.float64())
+        schema = pa.schema([("_id", pa.string()), ("coarse_vehicle_class", pa.int32()), ("direction", pa.int32()),
+                            ("first_timestamp", pa.float64()), ("last_timestamp", pa.float64()),
+                            ("timestamp", list_f64), ("height", list_f64), ("length", list_f64),
+                            ("width", list_f64), ("starting_x", pa.float64()), ("ending_x", pa.float64()),
+                            ("x_position", list_f64), ("y_position", list_f64)])
+        os.makedirs(self.preprocessing_path, exist_ok=True)
+        tmp = self.trajectories_path + ".part"
+        db, coll = self.mongodb["database"], self.mongodb["collection_name"]
+        total = 0
+        with _mongo_client() as client:
+            cursor = client[db][coll].find({}, {"_id": 1, **{k: 1 for k in MONGODB_FIELDS}}) \
+                .batch_size(MONGODB_DOWNLOAD_BATCH)
+            if limit_records is not None:
+                cursor = cursor.limit(limit_records)
+            writer = pq.ParquetWriter(tmp, schema, compression="zstd")
+            batch = []
+            try:
+                for doc in cursor:
+                    batch.append({"_id": str(doc["_id"]), **{k: doc.get(k) for k in MONGODB_FIELDS}})
+                    if len(batch) >= MONGODB_DOWNLOAD_BATCH:
+                        writer.write_table(pa.Table.from_pylist(batch, schema=schema))
+                        total += len(batch)
+                        batch.clear()
+                        print(f"  {db}.{coll}: {total:,} trajectories ...", flush=True)
+                if batch:
+                    writer.write_table(pa.Table.from_pylist(batch, schema=schema))
+                    total += len(batch)
+            finally:
+                writer.close()
+        os.replace(tmp, self.trajectories_path)
+        print(f"downloaded {total:,} trajectories from {db}.{coll} -> {self.trajectories_path}", flush=True)
+
+    # ---------------- 2b. preprocess ---------------- #
+    def _geometry_args(self) -> tuple:
+        net = self.config["network"]
+        return (self.network_path, self.network_meta_path, self._abs(net["sumo_net"]),
+                self._abs(net["sumo_meta"]), self._abs(net["mile_markers"]))
+
     def preprocess_trajectories(self, workers: int = 2, limit_records: Optional[int] = None,
                                 flush_points: int = 4_000_000):
-        raw_path = self._abs(self.config["source_data"])
         for old in self._parts():
             os.remove(old)
+        if self.mongodb:
+            return self._preprocess_parquet(workers, limit_records, flush_points)
+        raw_path = self._abs(self.config["source_data"])
         print(f"indexing records in {raw_path} ...", flush=True)
         offsets = record_offsets(raw_path)
         size = os.path.getsize(raw_path)
@@ -585,6 +927,33 @@ class I24SimulationDataFull:
                  flush_points) for k in range(workers)]
         with ProcessPoolExecutor(workers) as pool:
             results = list(pool.map(_preprocess_worker, jobs))
+        total = {k: sum(r[k] for r in results) for k in results[0]}
+        print(f"preprocessed {total['records']:,} records: {total['samples']:,} samples, "
+              f"{total['kept']:,} on the network ({total['kept'] / max(total['samples'], 1):.1%})", flush=True)
+        return total
+
+    def _preprocess_parquet(self, workers: int, limit_records: Optional[int], flush_points: int):
+        """Live-database days: the download stage's parquet -> per-road parts. Row
+        groups are dealt round-robin to the workers; ``limit_records`` (testing)
+        keeps whole row groups until it is reached."""
+        import pyarrow.parquet as pq
+        if not os.path.exists(self.trajectories_path):
+            raise SystemExit(f"{self.trajectories_path} missing: run the download stage first")
+        md = pq.ParquetFile(self.trajectories_path).metadata
+        sizes = [md.row_group(g).num_rows for g in range(md.num_row_groups)]
+        starts = np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(np.int64)
+        groups = list(range(len(sizes)))
+        if limit_records is not None:
+            groups = [g for g in groups if starts[g] < limit_records]
+        x_offset = LIVE_DB_X_OFFSET_FT if self.mongodb.get("new_coordinate_system", True) else 0.0
+        x_offset = float(self.mongodb.get("x_offset_ft", x_offset))
+        print(f"preprocessing {self.trajectories_path}: {len(groups)} row groups, x offset {x_offset:.0f} ft "
+              f"(MM = (x + offset) / {MILE_FT:.0f})", flush=True)
+        workers = max(1, min(workers, len(groups)))
+        jobs = [(self.trajectories_path, groups[k::workers], [int(starts[g]) for g in groups[k::workers]], x_offset,
+                 self._geometry_args(), self.road_data_path, k, flush_points) for k in range(workers)]
+        with ProcessPoolExecutor(workers) as pool:
+            results = list(pool.map(_preprocess_parquet_worker, jobs))
         total = {k: sum(r[k] for r in results) for k in results[0]}
         print(f"preprocessed {total['records']:,} records: {total['samples']:,} samples, "
               f"{total['kept']:,} on the network ({total['kept'] / max(total['samples'], 1):.1%})", flush=True)
@@ -799,7 +1168,82 @@ class I24SimulationDataFull:
         self._write_macro(self.macro_metanet_path, frames)
 
     # ---------------- 7. off-ramp exit probabilities ---------------- #
-    def estimate_exit_probabilities(self) -> Dict[str, float]:
+    # def estimate_exit_probabilities(self) -> Dict[str, float]:   (now estimate_exit_probabilities_ids)
+    def estimate_exit_probabilities(self, method: str = "mainline") -> Dict[str, float]:
+        """beta per off-ramp, written as ``exit_probability`` on every cell of the ramp in
+        network.json and network_metanet.json (see estimate_exit_probabilities_ids).
+
+        method "mainline" (default): from the mainline ASM field (macro.parquet), as
+        metanet_segments_full.ramp_counts_mainline measures the ramp:
+
+            beta = mean exit flow Q(s_g - d) - Q(s_g + d) - dN/dt  /  mean Q(s_g - d)
+
+        over the whole dataset window, s_g the gore, d <= 150 m (shorter near another
+        junction). The distinct-id ratio ("ids", the original) under-counts exits on
+        fragmented tracks: on the live 2026 days it gave wb_off_1138588478 ~3-4x too few
+        exits, and the model was fed 550-1,700 veh/h more than the mainline carries
+        (claude_debug_junk_folder/asm_check/road_demand_check.py). A ramp the mainline
+        balance can't measure (no cells at s_g +- d, ramp at a boundary) falls back to ids.
+
+        method "ids": the original distinct-id ratio (estimate_exit_probabilities_ids)."""
+        if method == "ids":
+            return self.estimate_exit_probabilities_ids()
+        if method != "mainline":
+            raise ValueError(f"exit-probability method {method!r}: expected mainline or ids")
+        with open(self.network_meta_path) as h:
+            side = json.load(h)
+        offs = [rid for rid, r in side["roads"].items() if r["kind"] == "off_ramp" and "boundary" not in r]
+        ids_betas = self.estimate_exit_probabilities_ids(write=False)
+        t0 = float(self.config["time_origin"])
+        block = 60.0
+        n_blocks = max(1, int(float(self.config["time_length"]) // block))
+        betas: Dict[str, float] = {}
+        for rid in offs:
+            info: Dict[str, dict] = {}
+            try:
+                _msf.ramp_counts_mainline(self.simulation_path, {rid: {"kind": "off"}}, t0, n_blocks, block, info=info)
+            except ValueError as e:
+                if rid in ids_betas:
+                    betas[rid] = ids_betas[rid]
+                    print(f"  {rid}: mainline balance unavailable ({e}); ids exit_probability {betas[rid]:.4f}",
+                          flush=True)
+                continue
+            i = info[rid]
+            if i["up_flow_veh_per_h"] <= 1e-6:
+                print(f"  {rid}: no mainline flow upstream of the gore; exit_probability left unset", flush=True)
+                continue
+            # a balance that goes negative in many windows is an ASM artefact at the gore (camera gap), not
+            # a measurement: 2026-12-02 eb_off_1016548859 100% (-> 0.0), wb_off_19442635 40% (-> 0.065)
+            if i["negative_share"] > EXIT_MAINLINE_MAX_CLIPPED and rid in ids_betas:
+                betas[rid] = ids_betas[rid]
+                print(f"  {rid}: mainline balance clipped in {100 * i['negative_share']:.0f}% of windows "
+                      f"(> {100 * EXIT_MAINLINE_MAX_CLIPPED:.0f}%), unreliable; ids exit_probability "
+                      f"{betas[rid]:.4f} (mainline would give "
+                      f"{i['mean_veh_per_h'] / i['up_flow_veh_per_h']:.4f})", flush=True)
+                continue
+            betas[rid] = round(min(1.0, i["mean_veh_per_h"] / i["up_flow_veh_per_h"]), 6)
+            print(f"  {rid}: mainline balance {i['mean_veh_per_h']:.0f} veh/h exiting of {i['up_flow_veh_per_h']:.0f} "
+                  f"(road {i['road']}, gore s {i['junction_s']:.0f}, d {i['offset_m']:.0f} m, "
+                  f"{100 * i['negative_share']:.0f}% of windows clipped) -> exit_probability {betas[rid]:.4f} "
+                  f"(ids {ids_betas.get(rid, float('nan')):.4f})", flush=True)
+        self._write_exit_probabilities(betas)
+        return betas
+
+    def _write_exit_probabilities(self, betas: Dict[str, float]) -> None:
+        for path in (self.network_path, self.network_metanet_path):
+            if not os.path.exists(path):
+                continue
+            with open(path) as h:
+                data = json.load(h)
+            for rid, b in betas.items():
+                for c in data["roads"][rid]["cells"].values():
+                    c["exit_probability"] = b
+            with open(path, "w") as h:
+                json.dump(data, h, indent=2)
+            print(f"wrote exit probabilities into {path}", flush=True)
+
+    # def estimate_exit_probabilities(self) -> Dict[str, float]:
+    def estimate_exit_probabilities_ids(self, write: bool = True) -> Dict[str, float]:
         """beta per off-ramp, from distinct trajectory ids in micro.parquet:
 
             beta = |vehicles exiting| / |vehicles at the mainline station just
@@ -852,39 +1296,19 @@ class I24SimulationDataFull:
             print(f"  {rid}: {n_exit} exiting ({n_ramp} seen on the ramp, exit-only lanes {exit_lanes or 'none'}) "
                   f"of {n_main} at road {mroad} step {gore_step} -> exit_probability {betas[rid]:.4f}", flush=True)
 
-        # Earlier estimate, kept for comparison: flow = density * speed from
-        # macro.parquet, summed over the window, ramp's first station over the
-        # mainline gore station. It reads ramps the cameras barely cover as
-        # nearly empty (EB Old Hickory exit 0.001), since an empty ASM cell is
-        # density 0.
-        # def total_flow(rid: str, step: int) -> float:
-        #     cells = [c["cell_id"] for c in net["roads"][rid]["cells"].values()
-        #              if int(c["cell_id"].rsplit("_step_", 1)[1]) == step]
-        #     ids = ", ".join(f"'{c}'" for c in cells)
-        #     q = con.execute(f"""
-        #         SELECT sum(density * velocity * time_length) FROM read_parquet('{self.macro_final_path}')
-        #         WHERE road_id = '{rid}' AND cell_id IN ({ids})""").fetchone()[0]
-        #     return float(q or 0.0)
-        # for rid, r in side["roads"].items():
-        #     if r["kind"] != "off_ramp" or "boundary" in r:
+        # for path in (self.network_path, self.network_metanet_path):
+        #     if not os.path.exists(path):
         #         continue
-        #     gore_step = int(r["mainline_step"]) - 1
-        #     ramp_q = total_flow(rid, 0)
-        #     main_q = total_flow(r["mainline_road"], gore_step)
-        #     if main_q > 0.0:
-        #         betas[rid] = round(ramp_q / main_q, 6)
-
-        for path in (self.network_path, self.network_metanet_path):
-            if not os.path.exists(path):
-                continue
-            with open(path) as h:
-                data = json.load(h)
-            for rid, b in betas.items():
-                for c in data["roads"][rid]["cells"].values():
-                    c["exit_probability"] = b
-            with open(path, "w") as h:
-                json.dump(data, h, indent=2)
-            print(f"wrote exit probabilities into {path}", flush=True)
+        #     with open(path) as h:
+        #         data = json.load(h)
+        #     for rid, b in betas.items():
+        #         for c in data["roads"][rid]["cells"].values():
+        #             c["exit_probability"] = b
+        #     with open(path, "w") as h:
+        #         json.dump(data, h, indent=2)
+        #     print(f"wrote exit probabilities into {path}", flush=True)
+        if write:
+            self._write_exit_probabilities(betas)
         return betas
 
     # ---------------- driver ---------------- #
@@ -955,13 +1379,139 @@ class I24SimulationDataFull:
         print(f"wrote {self.macro_metanet_segments_path}: {len(df)} rows, {df['cell_id'].nunique()} cells, "
               f"{n_blocks} blocks of {step:g} s", flush=True)
 
-    def build(self, stages: List[str], workers: int = 2, limit_records: Optional[int] = None):
+    # ---------------- 10. density-corrected derived dataset ---------------- #
+    def create_density_corrected_dataset(self, correction_path: str, exit_method: str = "mainline") -> str:
+        """Derived day <config>_dc.json / <simulation_dataset>_dc/ with the mainline densities of
+        macro.parquet corrected by the table (density_correction_full.apply_to_macro); see stage 10 in the
+        module docstring. Returns the derived config's path."""
+        import shutil
+
+        import pandas as pd
+
+        import density_correction_full as dcf
+
+        if self.config.get("derived_from"):
+            raise SystemExit(f"{self.config_path} is already a derived dataset")
+        with open(correction_path) as h:
+            table = json.load(h)
+        src = self.simulation_path.rstrip(os.sep)
+        dst = src + DERIVED_SUFFIX
+        os.makedirs(dst, exist_ok=True)
+        df = pd.read_parquet(self.macro_final_path)
+        self._write_macro(os.path.join(dst, "macro.parquet"), [dcf.apply_to_macro(df, table)])
+        for name in ("network.json", "network_metanet.json"):         # rewritten by exit_probability below
+            if os.path.exists(os.path.join(src, name)):
+                shutil.copyfile(os.path.join(src, name), os.path.join(dst, name))
+        for name in ("network_meta.json", "network_metanet_meta.json", "micro.parquet"):
+            link = os.path.join(dst, name)
+            if os.path.lexists(link):
+                os.remove(link)
+            if os.path.exists(os.path.join(src, name)):
+                os.symlink(os.path.relpath(os.path.join(src, name), dst), link)
+        cfg = json.loads(json.dumps(self.config))
+        rel_src = self.config["storage_locations"]["simulation_dataset"]
+        cfg["storage_locations"]["simulation_dataset"] = rel_src.rstrip("/") + DERIVED_SUFFIX + "/"
+        cfg["storage_locations"].pop("mongodb", None)                 # never downloaded into
+        cfg["derived_from"] = {"config": os.path.relpath(self.config_path, HERE),
+                               "density_correction": os.path.relpath(os.path.abspath(correction_path), HERE),
+                               "correction_days": table.get("days"),
+                               # "roads": {r: {"g": t["g"], "knots_kmh": t["knots_kmh"]}
+                               #           for r, t in table["roads"].items()}}
+                               "roads": {r: {"g": t["g"], "knots_kmh": t["knots_kmh"],
+                                             "rho_jam_veh_per_m": ((t.get("jam") or {}).get("rho_jam_veh_per_m")
+                                                                   if table.get("jam_cap", True) else None)}
+                                         for r, t in table["roads"].items()}}
+        out_cfg = os.path.splitext(self.config_path)[0] + DERIVED_SUFFIX + ".json"
+        with open(out_cfg, "w") as h:
+            json.dump(cfg, h, indent=2)
+        print(f"wrote {out_cfg} -> {dst}", flush=True)
+        I24SimulationDataFull(out_cfg).estimate_exit_probabilities(exit_method)
+        return out_cfg
+
+    # ---------------- 11. per-lane METANET calibration of the day ---------------- #
+    def calibrate_metanet_lanes(self, roads: List[str], recalibrate: bool = False) -> None:
+        """The day's own per-lane METANET calibration (sim_calibration_metanet_lanes_full_forward.py with
+        METANET_LANES_FLAGS, this day only), stored in its density-corrected dataset: the run in
+        <dataset>_dc/metanet_lanes/ and the final parameters (the run's checkpoints/road<R>/best.json) as
+        metanet_lanes_road<R>.json, with metanet_lanes_road<R>_meta.json saying how they were made. Given
+        an original config, works on its <config>_dc.json. A road that already has its result, or a
+        started run, is left alone unless ``recalibrate``."""
+        import shutil
+        import time
+
+        if not self.config.get("derived_from"):
+            dc = os.path.splitext(self.config_path)[0] + DERIVED_SUFFIX + ".json"
+            if not os.path.exists(dc):
+                raise SystemExit(f"metanet_lanes: {dc} missing; run the macro_corrected stage of "
+                                 f"{self.config_path} first")
+            print(f"metanet_lanes: {os.path.basename(self.config_path)} -> {os.path.basename(dc)}", flush=True)
+            return I24SimulationDataFull(dc).calibrate_metanet_lanes(roads, recalibrate)
+        day = os.path.splitext(os.path.basename(self.config_path))[0]       # e.g. 2026-12-02_dc
+        # the calibrator finds its days as config_full/<day>.json or config_full/<year>/<day>.json
+        expect = [os.path.join(DEFAULT_CONFIG_FULL, f"{day}.json"), os.path.join(DEFAULT_CONFIG_FULL, day[:4], f"{day}.json")]
+        if not any(os.path.exists(p) and os.path.samefile(p, self.config_path) for p in expect):
+            raise SystemExit(f"metanet_lanes: the calibrator would not find {self.config_path} as day {day} "
+                             f"(looks for {expect})")
+        run_dir = os.path.join(self.simulation_path, METANET_LANES_DIR)
+        for road in roads:
+            result = os.path.join(self.simulation_path, METANET_LANES_RESULT.format(road=road))
+            started = os.path.join(run_dir, "checkpoints", f"road{road}")
+            if not recalibrate and (os.path.exists(result) or os.path.exists(started)):
+                print(f"metanet_lanes: {day} road {road} skipped ({result if os.path.exists(result) else started} "
+                      f"exists; --recalibrate to run it again)", flush=True)
+                continue
+            if recalibrate and os.path.exists(started):
+                shutil.rmtree(started)          # else the calibrator's best.json would carry the old run's best
+            os.makedirs(run_dir, exist_ok=True)
+            log = os.path.join(run_dir, f"road{road}.log")
+            cmd = [sys.executable, "-u", METANET_LANES_CALIBRATOR, "--days", day, "--roads", str(road),
+                   *METANET_LANES_FLAGS, "--output-dir", run_dir]
+            print(f"metanet_lanes: {day} road {road} -> {log} (cb114's recipe, hours)", flush=True)
+            t0 = time.time()
+            with open(log, "w") as h:
+                h.write(" ".join(cmd) + "\n\n")
+                h.flush()
+                rc = subprocess.call(cmd, cwd=HERE, stdout=h, stderr=subprocess.STDOUT)
+            best = os.path.join(started, "best.json")
+            if rc != 0 or not os.path.exists(best):
+                raise SystemExit(f"metanet_lanes: {day} road {road} failed (exit {rc}); see {log}")
+            shutil.copyfile(best, result)
+            import sim_calibration_metanet_lanes_full_forward as lanes      # the bounds the run used
+            meta = {"day": day, "road": str(road), "result": os.path.basename(result),
+                    "source": os.path.relpath(best, HERE), "calibrator": os.path.relpath(METANET_LANES_CALIBRATOR, HERE),
+                    "command": [os.path.relpath(c, HERE) if os.path.isabs(c) else c for c in cmd[1:]],
+                    "recipe": "cb114 (lanes_eq5_noshared_road2_lr0.01_it30000_live_rampmainline_exitml_bptt15_block4_"
+                              "codebounds114)",
+                    "bounds": {k: list(v) for k, v in lanes.BOUNDS.items()},
+                    "ramp_bounds": {k: list(v) for k, v in lanes.RAMP_BOUNDS.items()},
+                    "seconds": round(time.time() - t0, 1),
+                    "finished": time.strftime("%Y-%m-%d %H:%M:%S")}
+            with open(os.path.join(self.simulation_path, METANET_LANES_SIDECAR.format(road=road)), "w") as h:
+                json.dump(meta, h, indent=2)
+            print(f"metanet_lanes: wrote {result} ({meta['seconds'] / 3600:.1f} h)", flush=True)
+
+    # def build(self, stages: List[str], workers: int = 2, limit_records: Optional[int] = None,
+    #           redownload: bool = False):
+    # def build(self, stages: List[str], workers: int = 2, limit_records: Optional[int] = None,
+    #           redownload: bool = False, exit_method: str = "mainline"):
+    # def build(self, stages: List[str], workers: int = 2, limit_records: Optional[int] = None,
+    #           redownload: bool = False, exit_method: str = "mainline", correction: Optional[str] = None):
+    def build(self, stages: List[str], workers: int = 2, limit_records: Optional[int] = None,
+              redownload: bool = False, exit_method: str = "mainline", correction: Optional[str] = None,
+              metanet_roads: Optional[List[str]] = None, recalibrate: bool = False):
+        if self.config.get("derived_from") and not set(stages) <= DERIVED_STAGES:
+            print(f"== {os.path.basename(self.config_path)}: derived dataset (from "
+                  f"{self.config['derived_from']['config']}); skipped -- rebuild it with that config's "
+                  f"macro_corrected stage (only {sorted(DERIVED_STAGES)} run on a derived config)", flush=True)
+            return
         for stage in stages:
             print(f"== {os.path.basename(self.config_path)}: {stage}", flush=True)
             if stage == "network":
                 self.create_network_file()
             elif stage == "network_metanet":
                 self.create_network_file_metanet()
+            elif stage == "download":
+                self.download_trajectories(redownload=redownload, limit_records=limit_records)
             elif stage == "preprocess":
                 self.preprocess_trajectories(workers=workers, limit_records=limit_records)
             elif stage == "micro":
@@ -974,11 +1524,19 @@ class I24SimulationDataFull:
             elif stage == "macro_metanet":
                 self.generate_macro_data_metanet()
             elif stage == "exit_probability":
-                self.estimate_exit_probabilities()
+                # self.estimate_exit_probabilities()
+                self.estimate_exit_probabilities(exit_method)
             elif stage == "network_metanet_segments":
                 self.create_network_file_metanet_segments()
             elif stage == "macro_metanet_segments":
                 self.generate_macro_data_metanet_segments()
+            elif stage == "macro_corrected":
+                if not correction:
+                    raise SystemExit("macro_corrected needs --correction <table.json> "
+                                     "(density_correction_full.py estimate)")
+                self.create_density_corrected_dataset(correction, exit_method)
+            elif stage == "metanet_lanes":
+                self.calibrate_metanet_lanes(metanet_roads or ["2"], recalibrate)
             else:
                 raise ValueError(f"unknown stage {stage}")
 
@@ -995,17 +1553,56 @@ def main():
                         "must divide the time window evenly")
     b = sub.add_parser("build", help="build the dataset for each config")
     b.add_argument("--configs", nargs="+", default=None, help="default: every config_full/*.json")
-    b.add_argument("--stages", nargs="+", default=STAGES, choices=STAGES)
+    # b.add_argument("--stages", nargs="+", default=STAGES, choices=STAGES)
+    b.add_argument("--stages", nargs="+", default=STAGES, choices=STAGES + OPTIONAL_STAGES)
+    b.add_argument("--correction", default=None,
+                   help="macro_corrected stage: density correction table (density_correction_full.py estimate)")
     b.add_argument("--workers", type=int, default=2, help="preprocessing processes")
     b.add_argument("--limit-records", type=int, default=None, help="testing: only the first N trajectories")
+    b.add_argument("--redownload", action="store_true",
+                   help="download stage: fetch the day again even if its trajectories.parquet exists")
+    b.add_argument("--exit-method", choices=("mainline", "ids"), default="mainline",
+                   help="exit_probability stage: mainline = exit share from the mainline ASM balance across "
+                        "the gore (default; needs the macro stage), ids = distinct-id ratio (the original, "
+                        "under-counts exits on fragmented tracks)")
+    b.add_argument("--metanet-roads", nargs="+", default=["2"],
+                   help="metanet_lanes stage: roads to calibrate, one after another (default: westbound 2)")
+    b.add_argument("--recalibrate", action="store_true",
+                   help="metanet_lanes stage: run again a road that already has a result or a started run "
+                        "(its old run folder is deleted first)")
+    d = sub.add_parser("new-day", help="config_full/2026/template.json -> config_full/2026/<day>.json "
+                                       "for a live-database day")
+    d.add_argument("days", nargs="+", help="YYYY-MM-DD")
+    d.add_argument("--collection", default=None,
+                   help="MongoDB collection (one day only); default: looked up from the day "
+                        f"(needs {MONGODB_URI_ENV})")
+    d.add_argument("--template", default=DEFAULT_TEMPLATE_2026)
+    d.add_argument("--out", default=DEFAULT_CONFIG_FULL_2026)
+    d.add_argument("--force", action="store_true", help="overwrite an existing config")
     args = p.parse_args()
 
     if args.command == "write-configs":
         write_config_files(args.source, args.out, args.cell_length, args.time_step)
         return
+    if args.command == "new-day":
+        if args.collection and len(args.days) > 1:
+            raise SystemExit("--collection names one day's collection; give one day with it")
+        for day in args.days:
+            write_day_config(day, args.collection, args.template, args.out, args.force)
+        return
     configs = args.configs or sorted(glob.glob(os.path.join(DEFAULT_CONFIG_FULL, "*.json")))
     for config_path in configs:
-        I24SimulationDataFull(config_path).build(args.stages, workers=args.workers, limit_records=args.limit_records)
+        # I24SimulationDataFull(config_path).build(args.stages, workers=args.workers, limit_records=args.limit_records,
+        #                                          redownload=args.redownload)
+        # I24SimulationDataFull(config_path).build(args.stages, workers=args.workers, limit_records=args.limit_records,
+        #                                          redownload=args.redownload, exit_method=args.exit_method)
+        # I24SimulationDataFull(config_path).build(args.stages, workers=args.workers, limit_records=args.limit_records,
+        #                                          redownload=args.redownload, exit_method=args.exit_method,
+        #                                          correction=args.correction)
+        I24SimulationDataFull(config_path).build(args.stages, workers=args.workers, limit_records=args.limit_records,
+                                                 redownload=args.redownload, exit_method=args.exit_method,
+                                                 correction=args.correction, metanet_roads=args.metanet_roads,
+                                                 recalibrate=args.recalibrate)
 
 
 if __name__ == "__main__":

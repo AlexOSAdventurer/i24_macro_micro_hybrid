@@ -44,7 +44,8 @@ from __future__ import annotations
 from functools import partial
 from typing import Dict, List, Optional, Tuple
 
-from simulation import I24MicroMask, MaskedSegmentRef, MaskPort, Simulation
+# from simulation import I24MicroMask, MaskedSegmentRef, MaskPort, Simulation
+from simulation import I24MicroMask, MaskedSegmentRef, MaskPort, METANETModel, Simulation
 
 
 class BankedPort(MaskPort):
@@ -131,6 +132,11 @@ class I24MicroSimBridgeFull:
         self.micro_coupler = micro_coupler
         if micro_coupler is not None:
             micro_coupler.bridge = self
+            # a coupling mode (coupling_modes.py) must match the macro model: LWR coupling
+            # on METANET (or the reverse) raises here instead of running silently
+            coupling = getattr(micro_coupler, "coupling", None)
+            if coupling is not None:
+                coupling.check_against(sim.macro_model)
 
     # ------------------------------------------------------------------ #
     # Network geometry
@@ -311,8 +317,22 @@ class I24MicroSimBridgeFull:
             if not first_step:
                 self.flow_memory_front[lane] -= self._macro_mass_in(lane, seg.start_s, seg.end_s)
 
+        new_lanes = {lane for lane in new_segments if lane not in self.segments}  # incl. every lane on the first step
         self.segments = new_segments
         self.lanes = sorted(new_segments, reverse=True)
+        # METANET coupling: each lane's vehicles one step ago, (absolute s, speed), for
+        # the masks' Edie face states (I24MicroMask.edie_state). The LWR path never
+        # reads them.
+        prev_states = getattr(self, "_prev_vehicle_states", {})
+        offset = self.middle_s - self.margin_s
+        # ... and the speed the bubble actually moved at since the last rebuild, the
+        # face speed the METANET face fluxes use (the mesh applies exactly this move
+        # this step; anchor_speed, the hero's instantaneous speed, differs from it
+        # while the hero accelerates). See I24MicroMask.metanet_face_speed.
+        prev_mid = getattr(self, "_prev_middle_s", None)
+        face_speed = None if prev_mid is None else (self.middle_s - prev_mid) / float(dt)
+        self._prev_middle_s = self.middle_s
+        new_prev_states: Dict[int, Dict[str, Tuple[float, float]]] = {}
         for lane, seg in new_segments.items():
             mask = I24MicroMask(
                 mask_id=self._mask_id(lane),
@@ -330,7 +350,14 @@ class I24MicroSimBridgeFull:
                 segment=seg,
             )
             mask.vehicles = {k: v for k, v in self.vehicles.items() if v.lane == lane}
+            mask.prev_vehicle_states = prev_states.get(lane)
+            mask.face_speed = face_speed
+            # METANET coupling: the remap's mask-jump booking skips a lane mask on the
+            # step it appears (its macro mass is booked above or seeded from data).
+            mask.coupling_new = lane in new_lanes
+            new_prev_states[lane] = {k: (float(v.s) + offset, float(v.s_dt)) for k, v in mask.vehicles.items()}
             self.sim.masking_cells[self._mask_id(lane)] = mask
+        self._prev_vehicle_states = new_prev_states
 
         # Ports for ramp junctions within reach of the window.
         supply_fn = getattr(self.micro_coupler, "merge_port_supply", None)
@@ -365,6 +392,57 @@ class I24MicroSimBridgeFull:
     def update_vehicles(self, vehicles) -> None:
         self.vehicles = vehicles
 
+    def _edie_handback(self, masks: Dict[int, "I24MicroMask"]) -> Dict[Tuple[str, str], Tuple[float, float]]:
+        """METANET hand-back at destroy: per base cell under the bubble, (mass, speed) of its bubble part.
+
+        Each covered piece [s0, s1] of a base cell gets the bubble's Edie density over that piece in the
+        last step (I24MicroMask.edie_state), instead of the lane's average (mask_mass, which spreads the
+        lane's vehicles evenly over the whole bubble). Per lane the pieces are rescaled so they sum to the
+        lane's mask_mass exactly -- the total the uniform hand-back returned, which also carries the last
+        step's face flow (see double_counted in destroy) -- so conservation and the memory bookkeeping are
+        unchanged; only where the mass goes moves. No Edie mass at all (no vehicle in the last step) but
+        mask_mass to return: spread by length, as before. Speed: the pieces' Edie speed, mass-weighted;
+        a cell no vehicle crossed takes the equilibrium speed at its handed-back density."""
+        sim = self.sim
+        active = getattr(sim, "active", None)
+        if active is None:
+            return {}
+        dt = float(sim.time_resolution)
+        model = sim.macro_model
+        out: Dict[Tuple[str, str], Tuple[float, float]] = {}
+        for lane, mask in masks.items():
+            pieces = [seg for ac in active.active_cells.values()
+                      if ac.kind == "mask" and ac.mask_id == mask.mask_id for seg in ac.base_segments]
+            if not pieces:
+                continue
+            target = sum(float(sim.network.get_cell(*bk).mask_mass) for bk in {seg[0] for seg in pieces})
+            edie = []
+            for (bk, s0, s1) in pieces:
+                rho, v = mask.edie_state(s0, s1, dt)
+                edie.append((bk, s1 - s0, max(float(rho), 0.0) * (s1 - s0), v))
+            total_edie = sum(m for _, _, m, _ in edie)
+            total_len = sum(L for _, L, _, _ in edie)
+            per_cell: Dict[Tuple[str, str], List[float]] = {}   # base key -> [mass, mass*speed, mass with speed, length]
+            for bk, L, m, v in edie:
+                if total_edie > 1e-12:
+                    m = m * target / total_edie
+                else:
+                    m = target * L / total_len if total_len > 1e-12 else 0.0
+                acc = per_cell.setdefault(bk, [0.0, 0.0, 0.0, 0.0])
+                acc[0] += m
+                acc[3] += L
+                if v is not None:
+                    acc[1] += m * float(v)
+                    acc[2] += m
+            for bk, (m, mv, m_v, L) in per_cell.items():
+                if m_v > 1e-12:
+                    v = mv / m_v
+                else:
+                    p = model.per_cell_params.get(bk, model.params) if model.per_cell_params else model.params
+                    v = p.equilibrium_speed(m / L if L > 1e-12 else 0.0)
+                out[bk] = (m, float(v))
+        return out
+
     def destroy(self) -> None:
         if not self.running:
             return
@@ -373,18 +451,34 @@ class I24MicroSimBridgeFull:
         # below but also in the mask_mass handed back below (a mask active cell's
         # mass after the fluid step is its vehicles plus that step's face flux).
         double_counted = {}
+        popped = {}
         for lane in list(self.segments):
             mask = self.sim.masking_cells.pop(self._mask_id(lane), None)
             if mask is not None:
                 double_counted[lane] = float(mask.rear_flow + mask.front_flow)
+                popped[lane] = mask
         for port in list(self.ports.values()):
             self._flush_port(port)
         self.ports.clear()
+        # METANET: where the bubble's vehicles were and how fast they went, per base cell
+        # (_edie_handback); LWR keeps the uniform mask_mass below (it has no speed state).
+        handback = self._edie_handback(popped) if isinstance(self.sim.macro_model, METANETModel) else {}
         # As I24MicroSimBridge.destroy: the mask mass goes back to the base cells,
         # whose mass then covers the whole cell again.
         for road_id, cell_id in self.sim.network.all_cell_keys():
             cell = self.sim.network.get_cell(road_id, cell_id)
-            cell.mass += cell.mask_mass
+            # cell.mass += cell.mask_mass
+            hb = handback.get((road_id, cell_id))
+            if hb is None:
+                cell.mass += cell.mask_mass
+            else:
+                m_bubble, v_bubble = hb
+                m_macro = max(float(cell.mass), 0.0)   # a partly covered cell's macro part (0 when wholly covered)
+                if m_macro > 1e-12 and cell.velocity is not None and m_macro + m_bubble > 1e-12:
+                    cell.velocity = (float(cell.velocity) * m_macro + v_bubble * m_bubble) / (m_macro + m_bubble)
+                else:
+                    cell.velocity = v_bubble
+                cell.mass += m_bubble
             cell.mask_mass = 0
             cell.macro_length = None
         # Unlike I24MicroSimBridge, the outstanding lane flux memories are handed

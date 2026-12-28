@@ -6,7 +6,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import gc
 
-def process_data(trajectory_file: str, config_file: str):
+def process_data_file(trajectory_file: str, config_file: str, coordinate_mm_offset: float = 0.0):
     current_dir = os.getcwd()
     with open(trajectory_file, "r") as f:
         full_data = json.load(f)
@@ -162,13 +162,13 @@ def process_data(trajectory_file: str, config_file: str):
 
     os.chdir(current_dir)
 
-process_data("i24_motion_source_data/2022-11-21.json", "config/2022-11-21.json")
-process_data("i24_motion_source_data/2022-11-22.json", "config/2022-11-22.json")
-process_data("i24_motion_source_data/2022-11-23.json", "config/2022-11-23.json")
-process_data("i24_motion_source_data/2022-11-24.json", "config/2022-11-24.json")
-process_data("i24_motion_source_data/2022-11-25.json", "config/2022-11-25.json")
-process_data("i24_motion_source_data/2022-11-28.json", "config/2022-11-28.json")
-process_data("i24_motion_source_data/2022-11-29.json", "config/2022-11-29.json")
-process_data("i24_motion_source_data/2022-11-30.json", "config/2022-11-30.json")
-process_data("i24_motion_source_data/2022-12-01.json", "config/2022-12-01.json")
-process_data("i24_motion_source_data/2022-12-02.json", "config/2022-12-02.json")
+process_data_file("i24_motion_source_data/2022-11-21.json", "config/2022-11-21.json")
+process_data_file("i24_motion_source_data/2022-11-22.json", "config/2022-11-22.json")
+process_data_file("i24_motion_source_data/2022-11-23.json", "config/2022-11-23.json")
+process_data_file("i24_motion_source_data/2022-11-24.json", "config/2022-11-24.json")
+process_data_file("i24_motion_source_data/2022-11-25.json", "config/2022-11-25.json")
+process_data_file("i24_motion_source_data/2022-11-28.json", "config/2022-11-28.json")
+process_data_file("i24_motion_source_data/2022-11-29.json", "config/2022-11-29.json")
+process_data_file("i24_motion_source_data/2022-11-30.json", "config/2022-11-30.json")
+process_data_file("i24_motion_source_data/2022-12-01.json", "config/2022-12-01.json")
+process_data_file("i24_motion_source_data/2022-12-02.json", "config/2022-12-02.json")

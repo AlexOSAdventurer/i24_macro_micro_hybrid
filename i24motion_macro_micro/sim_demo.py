@@ -669,17 +669,24 @@ def run_demo_metanet_full():
     # The 15-minute westbound calibration (2026-11-25) -- swap in the joint run's
     # results when they exist.
     result_files = [
-        "run_data/calibration_metanet_network_full_forward_4h_100m_noise15_warmup/checkpoints/road1/latest.json",
-        "run_data/calibration_metanet_network_full_forward_4h_100m_noise15_warmup/checkpoints/road2/latest.json"]
+        "run_data/calibration_metanet_network_full_forward_4h_100m_jax/joint_2022-11-29+2022-11-30_2022-11-30_road1_L100_dt2_forward_30-120min_supply_wave0.05_speed1.7_dist0.08_smooth0.5_noiselearn.json",
+        "run_data/eq5only_0620_full/checkpoints/road2/best.json"]
     with open(f"config_full/{day}.json", "r") as f:
         config = json.load(f)
     table = metanet_params_full.table_from_results(result_files) if result_files else None
     # Process noise on the mainline speed equation (km/h accumulated over one minute
     # by a 100 m cell; 0 = deterministic) and its seed.
-    speed_noise_kmh, noise_seed = 15.0, 42
+    speed_noise_kmh, noise_seed = 0.0, 42
+    # Origin queues at the upstream end and on-ramps (match a calibration run with
+    # --origin-queue), and the start: the recording ramps up over 06:00-06:16, so a
+    # run from 06:00 starts from a falsely empty road; 1200 s = 06:20 (to 09:50).
+    origin_queue, offset_s, hours = True, 1200.0, 3.5
     # sim, steps = metanet_segments_full.build_simulation(config, table=table, offset_s=0.0, hours=4.0)
-    sim, steps = metanet_segments_full.build_simulation(config, table=table, offset_s=0.0, hours=4.0,
-                                                        speed_noise_kmh=speed_noise_kmh, noise_seed=noise_seed)
+    # sim, steps = metanet_segments_full.build_simulation(config, table=table, offset_s=0.0, hours=4.0,
+    #                                                     speed_noise_kmh=speed_noise_kmh, noise_seed=noise_seed)
+    sim, steps = metanet_segments_full.build_simulation(config, table=table, offset_s=offset_s, hours=hours,
+                                                        speed_noise_kmh=speed_noise_kmh, noise_seed=noise_seed,
+                                                        origin_queue=origin_queue)
     for warning in sim.macro_model.stability_report(sim)[:5]:
         print("stability:", warning)
     for i in range(steps):
@@ -688,6 +695,236 @@ def run_demo_metanet_full():
             print(i)
 
     polyline = sim.network.roads["2"].left_polyline
+    heading_deg = math.degrees(math.atan2(polyline[-1][1] - polyline[0][1], polyline[-1][0] - polyline[0][0]))
+    run_app(sim, rotation_deg=180.0 - heading_deg)
+
+
+def run_demo_metanet_lanes_full():
+    """Per-lane network METANET on the full corridor, as calibrated.
+
+    One METANET cell per lane per 100 m station -- network.json, the LWR map's own
+    cells (lanes, lane drops/adds, exit lanes, ramps) -- at the 2 s step, with lane
+    changing on METANET's state (METANETModel(lateral=True)), set up exactly as
+    sim_calibration_metanet_lanes_full_forward.py calibrates it
+    (metanet_lanes_full.build_lane_simulation): each lane's first and last cell held
+    at its data, on-ramps fed by their counted flow, optional origin queues.
+    Parameters (per cell, per-station lane-change rates, merge delta) come straight
+    from that script's result file for the road; the empirical side of the viewer is
+    macro.parquet per lane.
+    """
+    import metanet_lanes_full
+
+    from sim_calibration_metanet_lanes_full_forward import day_config_path
+
+    # day = "2022-11-30"
+    # Live day 2026-12-02 with the 5-live-day joint fit codebounds25 (true eq5 0.362; tau 15-150,
+    # kappa 1-60, eta 1-60, rho_crit 18-45, lr 0.02, 10-min multiple shooting).
+    day = "2026-12-02_dc"
+    road = "2"
+    # The vanilla per-lane eq. 5 calibration (2026-11-29); a checkpoint's best.json or
+    # latest.json works too.
+    # result_file = ("run_data/lanes_eq5_1130_opt_curr3/"
+    #                "checkpoints/road2/best.json")
+    result_file = ("run_data/lanes_eq5_noshared_road2_lr0.01_it30000_live_rampmainline_exitml_bptt15_block4_codebounds114/"
+                   "checkpoints/road2/best.json")
+    # Match the calibration: origin queues, and 06:20-09:50 (the recording ramps up
+    # over 06:00-06:16, so a run from 06:00 starts from a falsely empty road).
+    # origin_queue, offset_s, hours = True, 1200.0, 3.5
+    # Live days: time_origin 05:30, data alive only from ~06:10-06:25 (dawn), so as cb25:
+    # 06:25-08:55, and on-ramp demand from the mainline balance (--ramp-demand mainline).
+    origin_queue, offset_s, hours, ramp_demand = True, 3300.0, 2.5, "mainline"
+    # with open(f"config_full/{day}.json", "r") as f:
+    with open(day_config_path(day), "r") as f:
+        config = json.load(f)
+    with open(result_file) as f:
+        result = json.load(f)
+    from simulation import Network
+    net, _, _ = metanet_lanes_full.load_lane_network(config, [road])
+    params = metanet_lanes_full.per_lane_params_from_result(Network.from_dict(net), result)
+    # sim, steps = metanet_lanes_full.build_lane_simulation(config, params, roads=[road], offset_s=offset_s,
+    #                                                       hours=hours, record_rollout=True,
+    #                                                       origin_queue=origin_queue, lateral=True)
+    sim, steps = metanet_lanes_full.build_lane_simulation(config, params, roads=[road], offset_s=offset_s,
+                                                          hours=hours, record_rollout=True,
+                                                          origin_queue=origin_queue, lateral=True,
+                                                          ramp_demand=ramp_demand)
+    for warning in sim.macro_model.stability_report(sim)[:5]:
+        print("stability:", warning)
+    for i in range(steps):
+        sim.step()
+        if i % 100 == 0:
+            print(i)
+    print("origin queues at the end (vehicles):", {k: round(v) for k, v in sim.origin_queues.items()})
+
+    polyline = sim.network.roads[road].left_polyline
+    heading_deg = math.degrees(math.atan2(polyline[-1][1] - polyline[0][1], polyline[-1][0] - polyline[0][0]))
+    run_app(sim, rotation_deg=180.0 - heading_deg)
+
+
+def run_demo_sumo_metanet_lanes_full():
+    """Per-lane METANET on the full corridor with a SUMO micro bubble.
+
+    The macro side is run_demo_metanet_lanes_full's (metanet_lanes_full.
+    build_lane_simulation: network.json's lane cells, per-lane calibrated
+    parameters, lane changing on METANET's state, each lane's ends held at the
+    data, on-ramps fed by counts, origin queues). The bubble is run_demo_sumo_full's
+    (I24MicroSimBridgeFull + I24SumoCouplerFull on westbound road "2" from s=2600 to
+    s=6300, restarted every 600 s). With a METANET macro model the coupling uses
+    METANET's own terms (designed 2026-11-30): face fluxes from the macro cells'
+    speed state and the bubble's Edie state over 100 m at each face; the cell
+    behind the bubble anticipates the bubble's density; mass leaving the bubble
+    carries the bubble's face speed into the macro cell; base cells under the
+    bubble keep its speed; spawned vehicles take the macro cells' METANET speeds.
+
+    SUMO drivers: with ``idm_class_params_file`` set, the calibrated per-class drivers
+    of sim_calibration_sumo_idm_lc.py --classes, set up as that calibration scores them
+    (sumo_idm_calibration's CalibCoupler/CalibEngine): vehicles carry their I-24 MOTION
+    class (vehicle_classes.py tables for the day: class-aware seeding and spawning),
+    each class its own vType cls0..cls5 (IDM + LC2013, desired speed v0 x speedFactor
+    with the class's speedDev), its own acceleration-noise sigma, a per-vehicle T drawn
+    at insertion (T_cv), mainline lane limits at the largest class v0, spawn gap the
+    smallest class s0. The hero is SUMO-driven with the midsize (class 1) type. Set it
+    to None for the previous FD-derived single-type drivers.
+    """
+    import metanet_lanes_full
+    from simulation import Network
+    from sim_calibration_metanet_lanes_full_forward import day_config_path
+
+    # day = "2022-11-30"
+    # Live day 2026-12-02 (density-corrected), road 2's own-day fit cb114 (12-02 only, 15-min
+    # windows; tau 5-60, eta 5-90, kappa 1-100, v_f 80-130, rho_crit 15-40, alpha 1-3, rho_max 110-150)
+    day = "2026-12-02_dc"
+    road = "2"  # the bubble's (hero) road
+    time_step = 2.0
+    # result_file = ("run_data/lanes_0620_210_smooth_rough_rhomax60/"
+    #                "lanes_joint_2022-11-29+2022-11-30_road2_L100_dt2_lanes_forward_210min_queue_smooth0.2_rough0.05_rhomax60.json")
+    # Macro roads and the per-lane result for each: both directions, from the 9-day
+    # calibration (11-30 held out). Swap in the continuation's lanes_joint_*.json files
+    # (run_data/lanes_0620_210_smooth_rough_rhomax60_9day_cont/) when they exist. A
+    # road left out of this dict is not simulated.
+    # result_files = {
+    #     "1": "run_data/lanes_eq5_1130_opt_curr3/checkpoints/road1/best.json",
+    #     "2": "run_data/lanes_eq5_1130_opt_curr3/checkpoints/road2/best.json",
+    # }
+    # Live days: road 2 only (no per-lane road-1 fit on the live days)
+    result_files = {
+        "2": ("run_data/lanes_eq5_noshared_road2_lr0.01_it30000_live_rampmainline_exitml_bptt15_block4_codebounds114/"
+              "checkpoints/road2/best.json"),
+    }
+    roads = sorted(result_files)
+    # 07:00 (as run_demo_sumo_full), two hours; origin queues as calibrated.
+    # origin_queue, offset_s, hours = True, 3600.0, 2.0
+    # Live days, as cb114 was calibrated: 06:25-08:55 (data alive only from ~06:10-06:25),
+    # origin queues, on-ramp demand from the mainline balance (--ramp-demand mainline)
+    origin_queue, offset_s, hours, ramp_demand = True, 3300.0, 2.5, "mainline"
+    #initial_middle_s, max_middle_s = 2600.0, 6300.0
+    initial_middle_s, max_middle_s = 1000.0, 6300.0
+    lanes = [-1, -2, -3, -4, -5]
+    # Calibrated per-class SUMO drivers (docstring). class_params.json holds every stage
+    # finished so far (classes not yet calibrated keep the init values); a finished stage's
+    # class_params_after_cls<k>.json works too. None = FD-derived single-type drivers.
+    #idm_class_params_file = "run_data/sumo_idm_lc_classes_rs24_cw05/class_params.json"
+    # idm_class_params_file = "run_data/sumo_idm_lc_classes_rs22_cw05_p25_cplmetanet_data/class_params_after_cls3.json"
+    # the finished run (all six class stages; train_rs22_cw05_p25_cplmetanet.sh, --face-flux data)
+    # idm_class_params_file = "run_data/sumo_idm_lc_classes_live_cw05_p25_cplmetanet_data_gapclass/class_params.json"
+    # the same file, copied out of run_data/ by sumo_calibration.sh
+    idm_class_params_file = "config_full/2026/sumo_idm_classes.json"
+    # with open(f"config_full/{day}.json", "r") as f:
+    with open(day_config_path(day), "r") as f:
+        config = json.load(f)
+    # with open(result_file) as f:
+    #     result = json.load(f)
+    dataset = config["storage_locations"]["simulation_dataset"]
+    # net, _, _ = metanet_lanes_full.load_lane_network(config, [road])
+    # params = metanet_lanes_full.per_lane_params_from_result(Network.from_dict(net), result)
+    net, _, _ = metanet_lanes_full.load_lane_network(config, roads)
+    network = Network.from_dict(net)
+    params = {}
+    for rid, path in result_files.items():
+        with open(path) as f:
+            params.update(metanet_lanes_full.per_lane_params_from_result(network, json.load(f)))
+    # sim, steps = metanet_lanes_full.build_lane_simulation(config, params, roads=[road], ...)
+    # sim, steps = metanet_lanes_full.build_lane_simulation(config, params, roads=roads, offset_s=offset_s,
+    #                                                       hours=hours, record_rollout=True,
+    #                                                       origin_queue=origin_queue, lateral=True)
+    sim, steps = metanet_lanes_full.build_lane_simulation(config, params, roads=roads, offset_s=offset_s,
+                                                          hours=hours, record_rollout=True,
+                                                          origin_queue=origin_queue, lateral=True,
+                                                          ramp_demand=ramp_demand)
+    sim.min_cell_length = 100.0
+    start_time = sim.current_time
+
+    gt = GroundTruthStore.from_parquet(os.path.join(dataset, "micro.parquet"), os.path.join(dataset, "macro.parquet"))
+    fd_p = canonical_params()  # the coupler's spawn spacing and speed caps, as run_demo_sumo_full
+    triangular_fd = TriangularFD(v_f=fd_p['v_f'], w=fd_p['w'], rho_j=fd_p['rho_j'])
+
+    # def make_coupler(desired_time):
+    #     return I24SumoCouplerFull(
+    #         gt, dt=time_step, fd=triangular_fd, lanes=lanes, mapping=config, hero_road=road,
+    #         desired_time=desired_time, desired_s=initial_middle_s, visible_window=150.0, ghost_window=0.0,
+    #         step_length=0.1, seed=42, gui=False, verbose=True, net_file=config["network"]["sumo_net"],
+    #         network_meta_path=os.path.join(dataset, "network_meta.json"),
+    #     )
+    n_coupler = [0]
+    if idm_class_params_file is not None:
+        import tempfile
+        import sumo_idm_calibration as sic
+        from sim_calibration_sumo_idm_lc import load_class_params
+        from vehicle_classes import load_tables
+        # as sumo_idm_calibration.run_sample/_run_sample with class_params
+        class_params = load_class_params(idm_class_params_file)
+        flat_params = sic.flatten_class_params(class_params)
+        class_tables = load_tables(day)
+        vtype_file = sic.write_class_vtype_file(class_params, os.path.join(
+            tempfile.mkdtemp(prefix="sumo_demo_"), "vtype_classes.add.xml"))
+        CalibCoupler = sic._calib_classes()[1]
+        print("SUMO drivers: per-class calibrated from", idm_class_params_file)
+        for k in sorted(class_params):
+            print(f"  cls{k}:", {n: round(v, 3) for n, v in class_params[k].items()})
+
+    def make_coupler(desired_time):
+        n_coupler[0] += 1
+        common = dict(dt=time_step, fd=triangular_fd, lanes=lanes, mapping=config, hero_road=road,
+                      desired_time=desired_time, desired_s=initial_middle_s, visible_window=150.0,
+                      ghost_window=0.0, step_length=0.1, seed=42, gui=False, verbose=True,
+                      net_file=config["network"]["sumo_net"],
+                      network_meta_path=os.path.join(dataset, "network_meta.json"))
+        if idm_class_params_file is None:
+            return I24SumoCouplerFull(gt, **common)
+        # class_vtypes={} (not None): vehicles keep their class vType's values (no FD
+        # per-vehicle overrides, no spawn-gap minGap); a fresh class seed per bubble
+        return CalibCoupler(gt, **common, additional_file=vtype_file, calib_params=flat_params,
+                            vehicle_classes=class_tables, class_seed=42 * 1000 + n_coupler[0],
+                            class_params=class_params, class_vtypes={}, coupling="metanet")
+
+    def make_bridge(coupler):
+        return I24MicroSimBridgeFull(sim=sim, road_id=road, initial_middle_s=initial_middle_s, margin_s=150.0,
+                                     max_middle_s=max_middle_s, micro_coupler=coupler,
+                                     bridge_callback_name="bridge_step")
+
+    bridge = make_bridge(make_coupler(start_time))
+    sim.current_bridge = bridge  # for headless checks (claude_debug_junk_folder/metanet_coupling_check.py)
+    bridge_time_step = 600.0
+    current_bridge_iteration = 1
+
+    def update_bridge_callback(current_time, resolution):
+        nonlocal bridge
+        nonlocal current_bridge_iteration
+        if (current_time - start_time) >= bridge_time_step * current_bridge_iteration:
+            if bridge.running:
+                bridge.destroy()
+            current_bridge_iteration += 1
+            bridge = make_bridge(make_coupler(sim.current_time))
+            sim.current_bridge = bridge
+            print("Bridge reset!")
+    sim.register_poststep_callback(update_bridge_callback, "bridge_restart")
+    for i in range(steps):
+        sim.step()
+        if i % 100 == 0:
+            print(i)
+    print("origin queues at the end (vehicles):", {k: round(v) for k, v in sim.origin_queues.items()})
+
+    polyline = sim.network.roads[road].left_polyline
     heading_deg = math.degrees(math.atan2(polyline[-1][1] - polyline[0][1], polyline[-1][0] - polyline[0][0]))
     run_app(sim, rotation_deg=180.0 - heading_deg)
 
@@ -754,6 +991,8 @@ def run_demo_metanet_full_100m():
 
 
 if __name__ == "__main__":
-    run_demo_metanet_full()
+    run_demo_sumo_metanet_lanes_full()
+    # run_demo_metanet_full()
+    # run_demo_metanet_lanes_full()
     # run_demo_sumo_full()
     #run_demo_sumo()

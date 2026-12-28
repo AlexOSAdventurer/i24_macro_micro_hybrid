@@ -1751,6 +1751,62 @@ class ConservativeRemapper:
             elif vel_len_den > 1e-12:
                 ac.velocity = vel_len_num / vel_len_den
 
+        if isinstance(simulation.macro_model, METANETModel) and simulation.masking_cells:
+            # METANET coupling only (the LWR path is unchanged).
+            ConservativeRemapper._book_mask_jump(simulation, network, active)
+
+    @staticmethod
+    def _book_mask_jump(simulation: "Simulation", network: Network, active: ActiveNetwork) -> None:
+        """Book into the bubble the macro mass this remap creates or drops (2026-11-30).
+
+        Within a step the mask is taken to move at constant speed: the face fluxes sweep
+        anchor_speed * dt and move_active_masks shifts the faces by the same amount. The
+        bridge then rebuilds the mask where the hero actually is, so each face jumps by
+        (actual move - anchor_speed * dt). Where that changes how much of a base cell the
+        macro side covers, the line above re-spreads the base cell's density over the new
+        cover and so creates (cover grew) or drops (cover shrank, or the cell became
+        wholly masked) mass. That difference goes to the flux memory of the mask face in
+        the same lane (absorb_macro_mass, as for absorbed pieces): dropped mass is owed
+        to the micro side, created mass is owed back by it. Skipped: pieces already
+        handled by the absorbed-segment booking above, and masks the bridge marks as new
+        this step (a bubble's first step is seeded from data; a lane entering the bubble
+        is booked by the bridge itself).
+        """
+        absorbed = {seg[0] for ac in active.active_cells.values() if ac.kind == "mask"
+                    for (seg, _) in ac.absorbed_segments}
+        assigned: Dict[Connection, float] = {}
+        touched: Set[Connection] = set()
+        for ac in active.active_cells.values():
+            for (base_key, s0, s1) in ac.base_segments:
+                touched.add(base_key)
+                if ac.kind == "normal":
+                    cell = network.get_cell(*base_key)
+                    macro_len = cell.macro_length if cell.macro_length is not None else cell.length
+                    dens = (cell.mass / macro_len) if macro_len > 1e-12 else 0.0
+                    assigned[base_key] = assigned.get(base_key, 0.0) + dens * (s1 - s0)
+        masks_by_lane: Dict[Tuple[str, int], List[ActiveCell]] = {}
+        for ac in active.active_cells.values():
+            if ac.kind == "mask":
+                masks_by_lane.setdefault((ac.road_id, ac.lane), []).append(ac)
+        for base_key in touched:
+            if base_key in absorbed:
+                continue
+            cell = network.get_cell(*base_key)
+            diff = assigned.get(base_key, 0.0) - float(cell.mass)
+            if abs(diff) <= 1e-12:
+                continue
+            cands = masks_by_lane.get((cell.road_id, cell.lane))
+            if not cands:
+                continue
+            centre = 0.5 * (cell.start_s + cell.end_s)
+            mac = min(cands, key=lambda m: min(abs(centre - m.start_s), abs(centre - m.end_s)))
+            mask = simulation.masking_cells.get(mac.mask_id)
+            absorb = getattr(mask, "absorb_macro_mass", None)
+            if absorb is None or getattr(mask, "coupling_new", False):
+                continue
+            side = "rear" if centre < 0.5 * (mac.start_s + mac.end_s) else "front"
+            absorb(-diff, side)
+
     @staticmethod
     def active_to_base(network: Network, active: ActiveNetwork) -> None:
         # Only accumulate mass from non-mask active cells.
@@ -2399,6 +2455,10 @@ class METANETParams:
     # stalled cell cannot swallow upstream traffic without bound. None (default):
     # no limit, plain METANET.
     rho_max: Optional[float] = None
+    # Per-lane METANET (METANETModel(lateral=True)): the speed-incentive lane-change
+    # rate (1/s) of this cell's station, used for every lane pair it belongs to. None:
+    # the cell's lane_change_model.lambda_lc (the LWR map's value).
+    lane_change_rate: Optional[float] = None
 
     @classmethod
     def from_paper_units(
@@ -2414,6 +2474,7 @@ class METANETParams:
         lanes: float = 1.0,
         merge_delta: float = 0.0,
         rho_max_veh_per_km_lane: Optional[float] = None,
+        lane_change_rate_per_s: Optional[float] = None,
     ) -> "METANETParams":
         """Build from the paper's units (hours, km, km/h, veh/km/lane).
 
@@ -2433,6 +2494,7 @@ class METANETParams:
             lanes=float(lanes),
             merge_delta=float(merge_delta),
             rho_max=None if rho_max_veh_per_km_lane is None else float(rho_max_veh_per_km_lane) / 1000.0,
+            lane_change_rate=None if lane_change_rate_per_s is None else float(lane_change_rate_per_s),
         )
 
     @classmethod
@@ -2544,18 +2606,39 @@ class METANETModel(MacroModel):
         offramp_split_schedule: Optional[Dict[Connection, Sequence[float]]] = None,
         schedule_origin: float = 0.0,
         schedule_step: float = 1.0,
-        speed_noise_kmh: float = 0.0,
+        speed_noise_kmh: Any = 0.0,
         noise_seed: Optional[int] = None,
         noise_roads: Optional[Sequence[str]] = None,
+        lateral: bool = False,
     ):
         self.params = params
+        # Per-lane METANET (one cell per lane, lanes = 1): lane changing driven by the
+        # cells' own METANET state (lateral_delta_density) instead of the triangular
+        # FD the CTM path's lane-change models read, and vehicles keep their speed
+        # when they change lane. False: lane exchange as before (ActiveNetwork).
+        self.lateral = bool(lateral)
+        self._lateral_in: Dict[str, List[Tuple[float, float]]] = {}
+        # Micro-bubble coupling (record_mask_faces): mass a mask hands to an adjacent
+        # macro cell this step, with the speed it carries ((vehicles, m/s) per cell,
+        # mixed in by advance() like lane changers), and each mask face's Edie state
+        # (mask_id, side) -> (rho, v, centre s of the face region).
+        self._face_in: Dict[str, List[Tuple[float, float]]] = {}
+        self._mask_face: Dict[Tuple[str, str], Tuple[float, Optional[float], float]] = {}
         # Process noise on eq. (3) (as in Wang & Papageorgiou's stochastic METANET):
         # each step v += sigma_step * N(0, 1) per cell, with sigma_step scaled as
         # space-time white noise so it means the same on any grid:
         #   sigma_step = speed_noise_kmh * sqrt(dt / 60 s) * sqrt(100 m / L)   (km/h)
         # i.e. speed_noise_kmh is the std accumulated over one minute by a 100 m cell.
         # Only cells of `noise_roads` (None = all) get noise; 0 = deterministic.
-        self.speed_noise_kmh = float(speed_noise_kmh)
+        # speed_noise_kmh may also be a {road_id: sigma} dict (a sigma calibrated per
+        # road); roads missing from it get none.
+        # self.speed_noise_kmh = float(speed_noise_kmh)
+        if isinstance(speed_noise_kmh, dict):
+            self.noise_by_road = {str(r): float(s) for r, s in speed_noise_kmh.items() if float(s) > 0.0}
+            self.speed_noise_kmh = max(self.noise_by_road.values(), default=0.0)
+        else:
+            self.noise_by_road = None
+            self.speed_noise_kmh = float(speed_noise_kmh)
         self.noise_roads = set(noise_roads) if noise_roads is not None else None
         self._noise_rng = np.random.default_rng(noise_seed)
         self.per_cell_params = per_cell_params or {}
@@ -2580,7 +2663,184 @@ class METANETModel(MacroModel):
             return self.per_cell_params.get(ac.base_segments[0][0], self.params)
         return self.params
 
+    # ---------------- per-lane METANET: lateral exchange ---------------- #
+    def lateral_delta_density(self, simulation: "Simulation", active: "ActiveNetwork",
+                              dt: float) -> Dict[str, float]:
+        """Per-lane lane changing on METANET's own state (lateral=True).
+
+        For each adjacent lane pair (as ActiveNetwork.lateral_delta_density pairs
+        them), over each overlapping pair of cells, at time t (``_prev``):
+
+        * speed incentive, as SpeedIncentiveLaneChange but on METANET speeds:
+              a -> b:  r * max(v_b - v_a, 0) / v*_a * rho_a * (1 - rho_b / rho_max_b)
+          with r the cells' METANETParams.lane_change_rate (1/s; the mean of the two
+          cells', i.e. the station's rate), else their lane_change_model.lambda_lc;
+          nobody enters a lane that ends for speed alone (as MandatoryLaneChange);
+        * mandatory, as MandatoryLaneChange.mandatory_delta: a lane that ends
+          relaxes toward its target density (0 for a drop; for an exit lane
+          min(beta Q / v*, rho*), Q the cross-section METANET flow) at rate
+          excess * v_source / d, gap acceptance 1 - rho / rho_max.
+
+        Mass is exchanged pairwise (conserved exactly). Every transfer is recorded
+        with its source speed, so advance() gives arriving vehicles their own speed
+        (momentum-conserving mix) instead of the receiving lane's.
+        """
+        self._lateral_in = {}
+        by_road_lane: Dict[Tuple[str, int], List["ActiveCell"]] = {}
+        for ac in active.active_cells.values():
+            if ac.kind == "mask" or ac.active_cell_id not in self._prev:
+                continue
+            by_road_lane.setdefault((ac.road_id, ac.lane), []).append(ac)
+        for cells in by_road_lane.values():
+            cells.sort(key=lambda c: c.start_s)
+        lanes_per_road: Dict[str, List[int]] = {}
+        for road_id, lane in by_road_lane:
+            lanes_per_road.setdefault(road_id, []).append(lane)
+
+        def state(ac):
+            rho, v = self._prev[ac.active_cell_id]
+            p = self.params_for(ac)
+            rl = p.per_lane_density(rho)
+            gap = 1.0 if p.rho_max is None else max(0.0, 1.0 - rl / p.rho_max)
+            rate = p.lane_change_rate
+            if rate is None:
+                lcm = ac.lane_change_model
+                rate = lcm.lambda_lc if isinstance(lcm, SpeedIncentiveLaneChange) else 0.0
+            return rho, v, p, gap, rate
+
+        delta: Dict[str, float] = {}
+
+        def move(src, dst, vehicles, v_src):
+            """`vehicles` > 0 from src to dst."""
+            delta[src.active_cell_id] = delta.get(src.active_cell_id, 0.0) - vehicles / src.length
+            delta[dst.active_cell_id] = delta.get(dst.active_cell_id, 0.0) + vehicles / dst.length
+            self._lateral_in.setdefault(dst.active_cell_id, []).append((vehicles, v_src))
+
+        def cross_section_flow(road_id: str, s: float) -> float:
+            total = 0.0
+            for (rid, _), cells in by_road_lane.items():
+                if rid != road_id:
+                    continue
+                for c in cells:
+                    if c.start_s <= s < c.end_s:
+                        rho, v = self._prev[c.active_cell_id]
+                        total += rho * v
+            return total
+
+        for road_id, lanes in lanes_per_road.items():
+            lanes = sorted(lanes)
+            for la, lb in zip(lanes[:-1], lanes[1:]):
+                cells_a, cells_b = by_road_lane[(road_id, la)], by_road_lane[(road_id, lb)]
+                for ca, cb, lo, hi in _overlapping_pairs(cells_a, cells_b):
+                    overlap = hi - lo
+                    rho_a, v_a, p_a, gap_a, rate_a = state(ca)
+                    rho_b, v_b, p_b, gap_b, rate_b = state(cb)
+                    rate = 0.5 * (rate_a + rate_b)
+                    a_to_b = rate * max(v_b - v_a, 0.0) / max(p_a.v_free, 1e-9) * rho_a * gap_b
+                    b_to_a = rate * max(v_a - v_b, 0.0) / max(p_b.v_free, 1e-9) * rho_b * gap_a
+                    if isinstance(cb.lane_change_model, MandatoryLaneChange):
+                        a_to_b = 0.0
+                    if isinstance(ca.lane_change_model, MandatoryLaneChange):
+                        b_to_a = 0.0
+                    if a_to_b > 0.0:
+                        move(ca, cb, min(a_to_b * overlap * dt, rho_a * overlap), v_a)
+                    if b_to_a > 0.0:
+                        move(cb, ca, min(b_to_a * overlap * dt, rho_b * overlap), v_b)
+                    # mandatory: a lane that ends empties toward its target
+                    for e, o in ((ca, cb), (cb, ca)):
+                        lcm = e.lane_change_model
+                        if not isinstance(lcm, MandatoryLaneChange):
+                            continue
+                        rho_e, v_e, p_e, gap_e, _ = state(e)
+                        rho_o, v_o, p_o, gap_o, _ = state(o)
+                        if lcm.lane_end == "exit":
+                            if lcm.exit_probability is None:
+                                continue
+                            q_t = float(lcm.exit_probability) * cross_section_flow(e.road_id, 0.5 * (lo + hi))
+                            rho_t = min(q_t / max(p_e.v_free, 1e-9), p_e.rho_crit * p_e.lanes)
+                        elif lcm.lane_end == "drop":
+                            rho_t = 0.0
+                        else:
+                            raise ValueError(f"MandatoryLaneChange.lane_end must be 'drop' or 'exit', got {lcm.lane_end!r}")
+                        d = max(lcm.lane_end_s - 0.5 * (lo + hi), lcm.min_distance_m)
+                        excess = rho_e - rho_t
+                        if excess > 0.0:        # out of the ending lane
+                            veh = min(excess * v_e / d * gap_o * overlap * dt, rho_e * overlap)
+                            if veh > 0.0:
+                                move(e, o, veh, v_e)
+                        else:                   # into it
+                            veh = min(-excess * v_o / d * gap_e * overlap * dt, rho_o * overlap)
+                            if veh > 0.0:
+                                move(o, e, veh, v_o)
+        return delta
+
+    def record_mask_faces(self, simulation: "Simulation", active: "ActiveNetwork",
+                          edge_flow: Dict[Tuple[str, str], float], dt: float) -> None:
+        """Micro-bubble coupling, after the face fluxes of this step are known.
+
+        Speed (option (a) of the coupling design): mass that LEAVES a mask through a
+        face enters the adjacent macro cell carrying the bubble's Edie speed at that
+        face, vehicle-weighted into that cell's speed by advance() (as lane changers
+        are). That is front-face flux > 0 (into the cell ahead) and rear-face flux < 0
+        (the bubble outrunning slow traffic: into the cell behind). Mass entering a
+        mask leaves the macro cell's speed unchanged. The cell ahead of a mask has
+        no convection from it (the mask is not in _prev: zero gradient), so the exit
+        speed is counted once, here.
+
+        Also keeps each face's Edie state for the anticipation term of the cell
+        behind a mask. Ports (ramps inside a bubble) are not handled here.
+        """
+        for (u, v), q in edge_flow.items():
+            if (u, v) in active.port_links:
+                continue
+            u_cell, v_cell = active.active_cells[u], active.active_cells[v]
+            if v_cell.kind == "mask" and u_cell.kind != "mask":
+                side, mask_id, macro_id, out_mass = "rear", v_cell.mask_id, u, -q * dt
+            elif u_cell.kind == "mask" and v_cell.kind != "mask":
+                side, mask_id, macro_id, out_mass = "front", u_cell.mask_id, v, q * dt
+            else:
+                continue
+            mask = simulation.masking_cells.get(mask_id)
+            states = getattr(mask, "metanet_face_states", None)
+            if not states or side not in states:
+                continue
+            rho_f, v_f = states[side]
+            seg = mask.segments[0]
+            L = min(getattr(mask, "face_region_m", 100.0), seg.end_s - seg.start_s)
+            centre = seg.start_s + 0.5 * L if side == "rear" else seg.end_s - 0.5 * L
+            self._mask_face[(mask_id, side)] = (float(rho_f), v_f, float(centre))
+            if out_mass > 0.0 and v_f is not None:
+                self._face_in.setdefault(macro_id, []).append((float(out_mass), float(v_f)))
+
+    def update_masked_base_speeds(self, simulation: "Simulation") -> None:
+        """Base cells wholly under a mask keep the bubble's Edie speed over their
+        extent, so a cell the bubble leaves behind resumes from the micro state
+        rather than its speed from before the bubble covered it. (Partly covered
+        cells already get the speed of their macro part from active_to_base.)"""
+        active = simulation.active
+        normal_keys = set()
+        for ac in active.active_cells.values():
+            if ac.kind != "mask":
+                for (base_key, _, _) in ac.base_segments:
+                    normal_keys.add(base_key)
+        dt = float(simulation.time_resolution)
+        for ac in active.active_cells.values():
+            if ac.kind != "mask":
+                continue
+            mask = simulation.masking_cells.get(ac.mask_id)
+            edie = getattr(mask, "edie_state", None)
+            if edie is None:
+                continue
+            for (base_key, s0, s1) in ac.base_segments:
+                if base_key in normal_keys:
+                    continue
+                _, v = edie(s0, s1, dt)
+                if v is not None:
+                    simulation.network.get_cell(*base_key).velocity = float(v)
+
     def prepare(self, simulation: "Simulation", active: "ActiveNetwork") -> None:
+        self._face_in = {}
+        self._mask_face = {}
         self._prev = {}
         for aid, ac in active.active_cells.items():
             if ac.kind != "normal":
@@ -2704,6 +2964,13 @@ class METANETModel(MacroModel):
                 if dn_prev is not None:
                     rho_dn_lane = self.params_for(dn).per_lane_density(dn_prev[0])
                     dx_dn = self._centre_distance(ac, dn)
+                elif dn.kind == "mask" and (dn.mask_id, "rear") in self._mask_face:
+                    # Micro-bubble coupling (designed 2026-11-30): the cell behind a
+                    # bubble anticipates the bubble's Edie density in the face region
+                    # at the mask's rear, centre to centre.
+                    rho_f, _, centre_f = self._mask_face[(dn.mask_id, "rear")]
+                    rho_dn_lane = self.params_for(dn).per_lane_density(rho_f)
+                    dx_dn = max(abs(centre_f - 0.5 * (ac.start_s + ac.end_s)), 1e-9)
             else:
                 key = ac.base_segments[-1][0] if ac.base_segments else None
                 if key in self.downstream_density_map:
@@ -2734,12 +3001,37 @@ class METANETModel(MacroModel):
             v_new = v + relaxation + convection - anticipation - merge
             # Before junctions: no merge term.
             # v_new = v + relaxation + convection - anticipation
+            # if self.speed_noise_kmh > 0.0 and (self.noise_roads is None or ac.road_id in self.noise_roads):
+            #     sigma = (self.speed_noise_kmh / 3.6) * math.sqrt(dt / 60.0) * math.sqrt(100.0 / max(ac.length, 1e-9))
+            #     v_new += sigma * float(self._noise_rng.standard_normal())
             if self.speed_noise_kmh > 0.0 and (self.noise_roads is None or ac.road_id in self.noise_roads):
-                sigma = (self.speed_noise_kmh / 3.6) * math.sqrt(dt / 60.0) * math.sqrt(100.0 / max(ac.length, 1e-9))
-                v_new += sigma * float(self._noise_rng.standard_normal())
+                s_kmh = (self.noise_by_road.get(ac.road_id, 0.0) if self.noise_by_road is not None
+                         else self.speed_noise_kmh)
+                if s_kmh > 0.0:
+                    sigma = (s_kmh / 3.6) * math.sqrt(dt / 60.0) * math.sqrt(100.0 / max(ac.length, 1e-9))
+                    v_new += sigma * float(self._noise_rng.standard_normal())
 
             if self.clamp_to_v_free:
                 v_new = min(v_new, p.v_free)
+            # if self.lateral and aid in self._lateral_in:
+            #     arrived = sum(n for n, _ in self._lateral_in[aid])
+            #     ... (now one mix over lane changers AND mass handed over by a micro bubble)
+            arrivals = []
+            if self.lateral and aid in self._lateral_in:
+                arrivals = self._lateral_in[aid]
+            if aid in self._face_in:
+                arrivals = list(arrivals) + self._face_in[aid]
+            if arrivals:
+                # Lane changers keep their speed: mix the cell's updated speed (its own
+                # vehicles) with each arrival's source-lane speed, vehicle-weighted.
+                # ac.mass already includes this step's lateral exchange. Mass leaving
+                # a micro bubble into this cell (record_mask_faces) is mixed the same
+                # way, at the bubble's face speed; ac.mass includes it too.
+                arrived = sum(n for n, _ in arrivals)
+                stay = max(float(ac.mass) - arrived, 0.0)
+                total = stay + arrived
+                if total > 1e-12:
+                    v_new = (stay * v_new + sum(n * vs for n, vs in arrivals)) / total
             ac.velocity = max(self.v_min, v_new)
 
             # Ramp source/sink of eq. (1). The mainline flux carried across the
@@ -3117,17 +3409,28 @@ class Simulation:
                 if v_cell.kind == "mask":
                     # Normal → mask: rear boundary flux determined by mask's Riemann solver
                     mask = self.masking_cells[v_cell.mask_id]
-                    
-                    edge_flow[(u, v)] = mask.rear_boundary_flux(
-                        u_cell.density, u_cell.fd, self.current_time, self.time_resolution
-                    )
+                    if isinstance(self.macro_model, METANETModel) and hasattr(mask, "rear_boundary_flux_metanet"):
+                        # METANET coupling: the face flux in METANET's terms (the
+                        # exterior cell's own speed state, the interior's Edie state).
+                        edge_flow[(u, v)] = mask.rear_boundary_flux_metanet(
+                            u_cell, v_cell, self.macro_model, self.current_time, self.time_resolution
+                        )
+                    else:
+                        edge_flow[(u, v)] = mask.rear_boundary_flux(
+                            u_cell.density, u_cell.fd, self.current_time, self.time_resolution
+                        )
                     mask_flow[(u, v)] = -edge_flow[(u, v)]
                 elif u_cell.kind == "mask":
                     # Mask → normal: front boundary flux determined by mask's Riemann solver
                     mask = self.masking_cells[u_cell.mask_id]
-                    edge_flow[(u, v)] = mask.front_boundary_flux(
-                        v_cell.density, v_cell.fd, self.current_time, self.time_resolution
-                    )
+                    if isinstance(self.macro_model, METANETModel) and hasattr(mask, "front_boundary_flux_metanet"):
+                        edge_flow[(u, v)] = mask.front_boundary_flux_metanet(
+                            v_cell, u_cell, self.macro_model, self.current_time, self.time_resolution
+                        )
+                    else:
+                        edge_flow[(u, v)] = mask.front_boundary_flux(
+                            v_cell.density, v_cell.fd, self.current_time, self.time_resolution
+                        )
                     mask_flow[(u, v)] = edge_flow[(u, v)]
                 else:
                     # Normal → normal: standard Godunov supply/demand
@@ -3232,7 +3535,12 @@ class Simulation:
         dt = self.time_resolution
 
         edge_flow, external_inflow, external_outflow, mask_flow = self._compute_active_edge_flows(active)
-        lateral_deltas = active.lateral_delta_density(dt)
+        # lateral_deltas = active.lateral_delta_density(dt)
+        if getattr(self.macro_model, "lateral", False):
+            # per-lane METANET: lane changing on the model's own state (METANETModel)
+            lateral_deltas = self.macro_model.lateral_delta_density(self, active, dt)
+        else:
+            lateral_deltas = active.lateral_delta_density(dt)
 
         rear_flow = np.zeros(len(active_ids), dtype=np.float64)
         front_flow = np.zeros(len(active_ids), dtype=np.float64)
@@ -3253,6 +3561,11 @@ class Simulation:
 
         for aid, q in external_outflow.items():
             front_flow[index_of[aid]] -= q
+
+        if isinstance(self.macro_model, METANETModel) and self.masking_cells:
+            # METANET coupling: speed carried by the mass that leaves a mask through
+            # its faces, and the face states for the anticipation term (advance()).
+            self.macro_model.record_mask_faces(self, active, edge_flow, dt)
 
         net_flow = rear_flow + front_flow
         # Mass-delta update. Mask faces return moving-frame flux, fixed faces return
@@ -3307,6 +3620,9 @@ class Simulation:
             ac.mass = float(rho * ac.length)
         """
         ConservativeRemapper.active_to_base(self.network, self.active)
+        if isinstance(self.macro_model, METANETModel) and self.masking_cells:
+            # METANET coupling: base cells under a bubble carry its Edie speed.
+            self.macro_model.update_masked_base_speeds(self)
         self.current_time += self.time_resolution
         # Optional: a run with no ground-truth store, or one that drives its own open
         # ends (METANET), takes its boundary conditions from the inflow/outflow maps
@@ -4435,6 +4751,17 @@ class I24MicroMask(ArbitraryMaskingCell):
         self.front_flux_total = front_flux_total
         self.current_rear_flux = None
         self.current_front_flux = None
+        # METANET coupling only (the *_metanet methods below; the LWR path never reads
+        # these): each vehicle's (absolute s, speed) one step earlier, set by the
+        # bridge when it rebuilds the mask, for the Edie face states; the length of
+        # the face regions; and the face states of this step, (rho, v) per side.
+        self.prev_vehicle_states: Optional[Dict[str, Tuple[float, float]]] = None
+        self.face_region_m = 100.0
+        self.metanet_face_states: Dict[str, Tuple[float, Optional[float]]] = {}
+        # True on the step this lane mask first appears (the bridge sets it): its macro
+        # mass is handled by the bridge (data seeding / _macro_mass_in), so
+        # ConservativeRemapper._book_mask_jump leaves it alone. METANET coupling only.
+        self.coupling_new = False
 
     @property
     def mass(self):
@@ -4624,6 +4951,153 @@ class I24MicroMask(ArbitraryMaskingCell):
         self.current_front_flux = net_flux
         return net_flux
         #return 0.0
+
+    # ------------------------------------------------------------------ #
+    # METANET coupling (Simulation calls these instead of rear/front_boundary_flux
+    # only when its macro model is a METANETModel; the LWR path is unchanged).
+    # ------------------------------------------------------------------ #
+    def edie_state(self, a: float, b: float, dt: float) -> Tuple[float, Optional[float]]:
+        """Edie's density and space-mean speed over road interval [a, b] (absolute s)
+        during the last step: each vehicle moves linearly from its position one
+        step ago (prev_vehicle_states; else extrapolated back with its speed) to its
+        position now. rho = time spent / ((b - a) dt) (veh/m); v = distance /
+        time spent (m/s), None when nobody was there. A vehicle that left this lane
+        during the step (only in prev) is extrapolated forward with its old speed."""
+        if b - a <= 1e-9 or dt <= 0.0:
+            return 0.0, None
+        offset = self.middle_s - self.margin_s
+        prev = self.prev_vehicle_states or {}
+        tracks = []
+        for key, veh in self.vehicles.items():
+            x1 = float(veh.s) + offset
+            if key in prev:
+                x0 = float(prev[key][0])
+            else:
+                x0 = x1 - float(veh.s_dt) * dt
+            tracks.append((x0, x1))
+        for key, (x0, v0) in prev.items():
+            if key not in self.vehicles:
+                tracks.append((float(x0), float(x0) + float(v0) * dt))
+        time_in = dist_in = 0.0
+        for x0, x1 in tracks:
+            lo, hi = (x0, x1) if x0 <= x1 else (x1, x0)
+            if hi - lo < 1e-9:
+                if a <= lo < b:
+                    time_in += dt
+                continue
+            ov = min(b, hi) - max(a, lo)
+            if ov > 0.0:
+                time_in += ov / (hi - lo) * dt
+                dist_in += ov
+        rho = time_in / ((b - a) * dt)
+        v = dist_in / time_in if time_in > 1e-12 else None
+        return rho, v
+
+    def metanet_face_speed(self) -> float:
+        """Speed of the faces for the METANET fluxes: the bubble's actual move since the
+        last mask rebuild (face_speed, set by I24MicroSimBridgeFull), i.e. the move the
+        mesh applies this step, so the moving-frame term takes exactly the swept strip's
+        mass out of the macro cell at the face; else the anchor speed (the hero's
+        instantaneous speed, which the LWR fluxes use; it differs while the hero
+        accelerates). Not a conservation matter: the face flux only moves mass between
+        the macro side and the flux memories."""
+        # fs = getattr(self, "face_speed", None)
+        # return float(fs) if fs is not None else float(self.anchor_speed)
+        # Reverted the same day: the mass-delta scheme moves the faces by update() * dt =
+        # anchor_speed * dt after the fluid step (move_active_masks), so the flux must
+        # sweep at that same speed; the bridge's actual displacement made the two
+        # disagree. The jump between where move_active_masks leaves the faces and where
+        # the bridge rebuilds them is a separate, still-open leak (the "teleport").
+        return float(self.anchor_speed)
+
+    def metanet_face_state(self, side: str, dt: float) -> Tuple[float, Optional[float]]:
+        """Edie state of the face region (face_region_m inside the mask at its rear or
+        front face); cached in metanet_face_states for the macro model."""
+        seg = self.segments[0]
+        L = min(self.face_region_m, seg.end_s - seg.start_s)
+        if side == "rear":
+            st = self.edie_state(seg.start_s, seg.start_s + L, dt)
+        elif side == "front":
+            st = self.edie_state(seg.end_s - L, seg.end_s, dt)
+        else:
+            raise ValueError(f"side must be 'rear' or 'front', got {side!r}")
+        self.metanet_face_states[side] = st
+        return st
+
+    def rear_boundary_flux_metanet(self, exterior: "ActiveCell", mask_cell: "ActiveCell", model: "METANETModel",
+                                   sim_time: float, dt: float) -> float:
+        """Net flux (veh/s) into the mask through its rear face, which moves at
+        c = anchor_speed: METANET's interface flux q = min(demand, supply) taken in
+        the face's frame.
+        * Upstream traffic catches the face (v_ext >= c): min(rho_ext (v_ext - c),
+          S_int - c rho_int) -- the interior's METANET supply less what
+          the moving face sweeps; negative when the face outruns a congested interior.
+        * Otherwise nobody enters; interior vehicles slower than the face fall out
+          behind it: min(0, rho_int (v_int - c)).
+        At c = 0 this is METANET's own min(rho v, S) between two cells."""
+        # c = float(self.anchor_speed)
+        c = self.metanet_face_speed()
+        p_e = model.params_for(exterior)
+        rho_e = float(exterior.density)
+        v_e = exterior.velocity if exterior.velocity is not None else p_e.equilibrium_speed(rho_e)
+        p_i = model.per_cell_params.get(mask_cell.base_segments[0][0], model.params) if mask_cell.base_segments \
+            else model.params
+        rho_i, v_i = self.metanet_face_state("rear", dt)
+        if v_i is None:
+            v_i = p_i.equilibrium_speed(rho_i)
+        if v_e >= c:
+            # supply = p_i.supply(rho_i) - c * max(rho_i, p_i.rho_crit * p_i.lanes)
+            # (max(., rho*) copied from the triangular-FD faces charged a sweep of rho*
+            # even below rho*: negative supply on an empty road once c > capacity / rho*,
+            # driving the macro cell negative -- METANET's clamp then created mass.)
+            supply = p_i.supply(rho_i) - c * rho_i
+            # Tried and REVERTED the same day (2026-12-28): flooring this at min(0, rho_i (v_i - c)), with
+            # the mirror floor at the front face. move_active_masks moves a face by c dt without moving the
+            # neighbour's mass, so the -c rho term is what takes the swept strip out of the macro cell; a
+            # negative supply is the face absorbing vehicles that a capacity-limited drain cannot carry
+            # away, whatever METANET's speed state says. Floored, the strip piled up in the cell ahead of
+            # the bubble (lane -3: 2 -> 150 veh in ~150 m, up to 1,300 veh/km) and anticipation then drove
+            # it to 50-80 m/s.
+            # supply = max(p_i.supply(rho_i) - c * rho_i, min(0.0, rho_i * (v_i - c)))
+            net_flux = min(rho_e * (v_e - c), supply)
+        else:
+            net_flux = min(0.0, rho_i * (v_i - c))
+        self.rear_flux_memory += (net_flux * dt)
+        self.rear_flux_total += (net_flux * dt)
+        self.current_rear_flux = net_flux
+        return net_flux
+
+    def front_boundary_flux_metanet(self, exterior: "ActiveCell", mask_cell: "ActiveCell", model: "METANETModel",
+                                    sim_time: float, dt: float) -> float:
+        """Net flux (veh/s) out of the mask through its front face (moving at c), the
+        mirror of rear_boundary_flux_metanet:
+        * interior traffic catches the face (v_int >= c): min(rho_int (v_int - c),
+          S_ext - c rho_ext), negative when the face runs into a
+          congested exterior (it sweeps those vehicles in);
+        * otherwise nobody leaves; exterior vehicles slower than the face are swept
+          in: min(0, rho_ext (v_ext - c))."""
+        # c = float(self.anchor_speed)
+        c = self.metanet_face_speed()
+        p_e = model.params_for(exterior)
+        rho_e = float(exterior.density)
+        v_e = exterior.velocity if exterior.velocity is not None else p_e.equilibrium_speed(rho_e)
+        p_i = model.per_cell_params.get(mask_cell.base_segments[-1][0], model.params) if mask_cell.base_segments \
+            else model.params
+        rho_i, v_i = self.metanet_face_state("front", dt)
+        if v_i is None:
+            v_i = p_i.equilibrium_speed(rho_i)
+        if v_i >= c:
+            # supply = p_e.supply(rho_e) - c * max(rho_e, p_e.rho_crit * p_e.lanes)  (see the rear face)
+            supply = p_e.supply(rho_e) - c * rho_e
+            # Floor tried and reverted 2026-12-28 -- see rear_boundary_flux_metanet.
+            # supply = max(p_e.supply(rho_e) - c * rho_e, min(0.0, rho_e * (v_e - c)))
+            net_flux = min(rho_i * (v_i - c), supply)
+        else:
+            net_flux = min(0.0, rho_e * (v_e - c))
+        self.front_flux_memory += (net_flux * dt)
+        self.front_flux_total += (net_flux * dt)
+        self.current_front_flux = net_flux
+        return net_flux
 
     def render(self, rotate_fn) -> list:
         """Draw each vehicle in this lane as a filled rectangle."""

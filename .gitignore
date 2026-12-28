@@ -1,3 +1,6 @@
+i24motion_macro_micro/mongodb_data
+i24motion_macro_micro/config_full
+mongodb_data
 i24motion_to_carla
 .tmp
 __pycache__/
@@ -23,6 +26,13 @@ i24motion_macro_micro/preprocessing_data/
 i24motion_macro_micro/preprocessing_data_100m_1s/
 i24motion_macro_micro/11-30-2022/
 i24motion_macro_micro/simulation_dataset/
+i24motion_macro_micro/simulation_dataset.zip
+# Full-corridor pipeline (simulation_dataset_full.py): 4-5 GB micro.parquet per day.
+# Missing from here, VS Code's agent host (agentHostGitService) ran `git add -A` over
+# them every ~1-2 min with a 5 s timeout, orphaning ~0.23 GB per attempt: 1,402
+# tmp_packs, 300 GB, 2026-11-17 to 11-20, until the disk filled.
+i24motion_macro_micro/preprocessing_data_full/
+i24motion_macro_micro/simulation_dataset_full/
 
 # Simulation / sweep / RL outputs
 i24motion_macro_micro/simplified_scenario_tests/verification_results*/

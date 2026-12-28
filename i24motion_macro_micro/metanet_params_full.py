@@ -99,6 +99,10 @@ def table_from_results(result_paths) -> dict:
                                      for k in PARAM_KEYS}
         if "merge_delta" in r:
             entry["merge_delta"] = float(r["merge_delta"])
+        # Process-noise sigma of the speed equation, where the calibration had one
+        # (fixed or learned); metanet_segments_full.build_simulation(speed_noise_kmh=None) uses it.
+        if r.get("speed_noise_kmh"):
+            entry["speed_noise_kmh"] = float(r["speed_noise_kmh"])
         roads[r["road_id"]] = entry
     return {"source": {"results": [os.path.basename(p) for p in result_paths]}, "roads": roads}
 

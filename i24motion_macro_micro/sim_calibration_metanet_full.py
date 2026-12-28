@@ -116,29 +116,41 @@ MAINLINE_ROADS = ("1", "2")
 # Paper Table I bounds, paper units (tau in seconds here; the paper writes it in
 # hours as 15/3600-60/3600). Used with --paper-bounds.
 PAPER_BOUNDS = {
-    "tau_s": (15.0, 60.0),
+    "tau_s": (5.0, 60.0),
     "eta_km2_per_h": (15.0, 60.0),
     "kappa_veh_per_km_lane": (5.0, 60.0),
     "v_free_kmh": (110.0, 150.0),
-    "rho_crit_veh_per_km_lane": (15.0, 100.0),
-    "alpha": (0.5, 5.0),
+    "rho_crit_veh_per_km_lane": (15.0, 50.0),
+    "alpha": (1.0, 4.0),
 }
 # Default bounds: Table I widened. Under Table I most segments ended with 3-5
 # parameters on a bound (2026-11-24 run): v* at its 110 km/h floor although this
 # corridor's free flow is ~100 km/h, rho* at 15 or 100, tau at 15 or 60, eta and
 # kappa at either end. tau's floor is also raised to the step by the stability
 # condition delta/tau <= 1 (see build_nlp), whatever is written here.
+
+"""
 BOUNDS = {
-    "tau_s": (5.0, 90.0),
+    "tau_s": (1.0, 150.0),
+    "eta_km2_per_h": (1.0, 150.0),
+    "kappa_veh_per_km_lane": (0.1, 100.0),
+    "v_free_kmh": (20.0, 160.0),
+    "rho_crit_veh_per_km_lane": (1.0, 100.0),
+    "alpha": (0.1, 10.0),
+}
+"""
+
+BOUNDS = {
+    "tau_s": (5.0, 60.0),
     "eta_km2_per_h": (5.0, 90.0),
     "kappa_veh_per_km_lane": (1.0, 100.0),
-    "v_free_kmh": (80.0, 150.0),
-    "rho_crit_veh_per_km_lane": (10.0, 100.0),
-    "alpha": (0.3, 6.0),
+    "v_free_kmh": (80.0, 130.0),
+    "rho_crit_veh_per_km_lane": (15.0, 40.0),
+    "alpha": (1.0, 3.0),
 }
 R_BOUNDS = (0.0, 2000.0)     # on-ramp inflow, veh/h
 BETA_BOUNDS = (0.0, 0.9)     # off-ramp split ratio
-WEIGHTS = {"v": 20.0, "rho": 1.0, "q": 1.0}
+WEIGHTS = {"v":20.0, "rho": 1.0, "q": 1.0}
 RHO_FLOOR = 1e-3             # veh/km, keeps the power in V[rho] differentiable
 
 

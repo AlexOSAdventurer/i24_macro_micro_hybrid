@@ -18,16 +18,23 @@ Coordinate contract, verified against the converted network
 Vehicles run on SUMO's own car-following and lane-change models.  The coupler
 influences them in exactly two places: it inserts and removes vehicles at the
 bubble boundaries, and it pushes the downstream macroscopic velocity onto the
-leading vehicle of each lane with ``setSpeed``.
+leading vehicle of each lane with ``setSpeed``.  Under a METANET macro model the
+leading vehicle instead keeps its own IDM, following a virtual leader built from
+the macro cell ahead (``apply_virtual_leaders``).
 """
 from __future__ import annotations
 
+import math
 import os
 from typing import Dict, List, Optional
 
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Virtual leader (METANET only): bounds on the bumper-to-bumper gap to the phantom.
+VIRTUAL_LEADER_GAP_MAX = 300.0   # m; also the gap used when the cell ahead is (nearly) empty
+VIRTUAL_LEADER_GAP_MIN = 0.5     # m; a jammed cell ahead (1/rho - l <= 0) brakes hard, never divides by 0
 
 DEFAULT_NET_FILE = os.path.join(HERE, "sumo", "i24_corridor.net.xml")
 DEFAULT_ADDITIONAL_FILE = os.path.join(HERE, "sumo", "i24_corridor_coupled.add.xml")
@@ -518,6 +525,11 @@ class I24MotionSumoSimulationCoupled:
         """
         if not self.lead_speed_control:
             return
+        if self._metanet_macro():
+            # METANET carries a speed state: the leader keeps its own IDM behind a virtual
+            # leader instead of being pegged (LWR has no non-equilibrium speed to follow)
+            self._release_former_leaders(self.apply_virtual_leaders())
+            return
         road_id = str(self.coupler.hero_road)
         leaders: Dict[int, Optional[dict]] = {lane: None for lane in self.coupler.get_lanes()}
         rear_edge, front_edge = self.get_current_visible_window_substep()
@@ -525,7 +537,8 @@ class I24MotionSumoSimulationCoupled:
             lane = record["last_lane_id"]
             if lane not in leaders:
                 continue
-            elif (record["last_s"] >= (front_edge - self.coupler.transition_region_size)) and ((leaders[lane] is None) or (record["last_s"] > leaders[lane]["last_s"])):
+            # elif (record["last_s"] >= (front_edge - self.coupler.transition_region_size)) and ((leaders[lane] is None) or (record["last_s"] > leaders[lane]["last_s"])):
+            elif (record["last_s"] >= (front_edge - self.coupler.transition_region(lane, "ahead"))) and ((leaders[lane] is None) or (record["last_s"] > leaders[lane]["last_s"])):
                 leaders[lane] = record
 
         new_lead_ids = set()
@@ -547,7 +560,22 @@ class I24MotionSumoSimulationCoupled:
                 pass
             self.lead_controlled[cosim_id] = True
 
-        # Anything that stopped being a leader goes back to car-following.
+        # # Anything that stopped being a leader goes back to car-following.
+        # for cosim_id in list(self.lead_controlled.keys()):
+        #     if cosim_id in new_lead_ids:
+        #         continue
+        #     record = self.visible_states.get(cosim_id)
+        #     self.lead_controlled.pop(cosim_id, None)
+        #     if record is None:
+        #         continue
+        #     try:
+        #         self.conn.vehicle.setSpeed(record["sumo_id"], -1)
+        #     except Exception:
+        #         pass
+        self._release_former_leaders(new_lead_ids)
+
+    def _release_former_leaders(self, new_lead_ids) -> None:
+        """Anything that stopped being a leader goes back to car-following."""
         for cosim_id in list(self.lead_controlled.keys()):
             if cosim_id in new_lead_ids:
                 continue
@@ -559,6 +587,146 @@ class I24MotionSumoSimulationCoupled:
                 self.conn.vehicle.setSpeed(record["sumo_id"], -1)
             except Exception:
                 pass
+
+    # ---------------- virtual leader (METANET) ---------------- #
+    def _metanet_macro(self) -> bool:
+        from simulation import METANETModel
+        sim = getattr(getattr(self.coupler, "bridge", None), "sim", None)
+        return sim is not None and isinstance(getattr(sim, "macro_model", None), METANETModel)
+
+    def _idm_params(self, veh_id: str) -> Optional[dict]:
+        """A vehicle's IDM parameters as SUMO holds them (its vType, or the per-vehicle
+        values set at insertion, e.g. the drawn T), cached per SUMO id."""
+        cache = self.__dict__.setdefault("_idm_param_cache", {})
+        p = cache.get(veh_id)
+        if p is None:
+            v = self.conn.vehicle
+            try:
+                p = {"accel": float(v.getAccel(veh_id)), "decel": float(v.getDecel(veh_id)),
+                     "tau": float(v.getTau(veh_id)), "min_gap": float(v.getMinGap(veh_id)),
+                     "max_speed": float(v.getMaxSpeed(veh_id))}
+            except Exception:
+                return None
+            # try:
+            #     p["delta"] = float(v.getParameter(veh_id, "carFollowModel.delta") or 4.0)
+            # except Exception:
+            #     p["delta"] = 4.0   # SUMO's IDM default
+            # SUMO does not expose IDM's delta over TraCI (getParameter returns "" for every
+            # key): per class from class_delta (CalibCoupler), else the flat calib_params,
+            # else SUMO's IDM default 4
+            p["delta"] = 4.0
+            class_delta = getattr(self, "class_delta", None)
+            tid = ""
+            try:
+                tid = v.getTypeID(veh_id).split("@")[0]
+            except Exception:
+                pass
+            if class_delta and tid.startswith("cls") and tid[3:].isdigit() and int(tid[3:]) in class_delta:
+                p["delta"] = float(class_delta[int(tid[3:])])
+            elif getattr(self, "calib_params", None) and "delta" in self.calib_params:
+                p["delta"] = float(self.calib_params["delta"])
+            cache[veh_id] = p
+        return p
+
+    def _noise_sigma(self, record) -> float:
+        """The acceleration-noise sigma apply_idm_noise would give this vehicle (per
+        class when the engine has class_sigma)."""
+        class_sigma = getattr(self, "class_sigma", None)
+        if class_sigma:
+            c = record["cosim_data"].get("class")
+            c = int(c) if isinstance(c, (int, np.integer)) or (isinstance(c, str) and c.lstrip("-").isdigit()) else -1
+            return float(class_sigma.get(c, self.idm_sigma or 0.0))
+        return float(self.idm_sigma or 0.0)
+
+    def _lane_mean_length(self, road_id, lane) -> float:
+        """Mean vehicle length in a lane now: the class mix (when the coupler has class
+        tables) times each class's mean length, else the coupler's average spawn length."""
+        sampler = getattr(self.coupler, "class_sampler", None)
+        if sampler is not None:
+            try:
+                mix = sampler.mix(road_id, lane, self.current_timestamp)
+                lengths = np.array([float(np.mean(sampler.geo[c][0])) if c in sampler.geo else np.nan
+                                    for c in range(len(mix))])
+                ok = np.isfinite(lengths)
+                if ok.any() and mix[ok].sum() > 0:
+                    return float((mix[ok] * lengths[ok]).sum() / mix[ok].sum())
+            except Exception:
+                pass
+        return float(self.coupler.average_spawn_length)
+
+    def apply_virtual_leaders(self) -> set:
+        """METANET: each lane's frontmost vehicle follows a phantom leader built from the
+        macro cell ahead, with its own IDM (and noise) instead of a pegged speed.
+
+        Gap to the phantom (bumper to bumper), with rho_a the cell's per-lane density,
+        v_a its speed state, d the distance from the vehicle's front bumper to the front
+        edge and l the lane's mean vehicle length:
+          * rho_a <= 1 / (GAP_MAX + l) (cell (nearly) empty): gap = GAP_MAX, and the phantom
+            drives at max(v_a, v) -- an emptied cell's speed state can lag (it relaxes to
+            v* only over tau), and an empty cell must never slow the follower;
+          * else gap = min(GAP_MAX, max(d, 1/rho_a - l, GAP_MIN)), phantom at v_a.
+        1/rho_a is only formed above the threshold, so an empty cell never divides by 0.
+        Acceleration: SUMO's IDM form a (1 - (v/v0)^delta - (s*/gap)^2),
+        s* = s0 + max(0, v T + v (v - v_a) / (2 sqrt(a b))), with the vehicle's own
+        a, b, T, s0, delta and desired speed v0 (its allowed speed), plus the noise draw
+        apply_idm_noise would have given it (it skips lead-controlled vehicles). Commanded
+        as setSpeed(v + a dt) each substep, so SUMO's safe-speed check still applies.
+        A lane with no macro cell ahead (lane end) gets no phantom: SUMO's own following.
+        Returns the cosim ids now under control."""
+        road_id = str(self.coupler.hero_road)
+        _, front_edge = self.get_current_visible_window_substep()
+        leaders: Dict[int, Optional[dict]] = {lane: None for lane in self.coupler.get_lanes()}
+        for record in self.visible_states.values():
+            lane = record["last_lane_id"]
+            if lane in leaders and (leaders[lane] is None or record["last_s"] > leaders[lane]["last_s"]):
+                leaders[lane] = record
+        dt = self.step_length
+        model = self.coupler.bridge.sim.macro_model
+        new_lead_ids = set()
+        for lane, record in leaders.items():
+            if record is None:
+                continue
+            cell = self.coupler._neighbor_cell(lane, "ahead")
+            if cell is None:
+                continue
+            veh_id = record["sumo_id"]
+            sample = self._vehicle_sample(veh_id)
+            p = self._idm_params(veh_id)
+            if p is None:
+                continue
+            try:
+                v = float(sample[self._tc.VAR_SPEED]) if sample is not None else float(self.conn.vehicle.getSpeed(veh_id))
+                v0 = min(float(self.conn.vehicle.getAllowedSpeed(veh_id)), p["max_speed"])
+            except Exception:
+                continue
+            v0 = max(v0, 0.1)
+            rho_a = (cell.mass / max(cell.end_s - cell.start_s, 1e-9)) / max(float(model.params_for(cell).lanes), 1e-9)
+            v_a = float(self.coupler._macro_cell_speed(cell))
+            ell = self._lane_mean_length(road_id, lane)
+            if rho_a <= 1.0 / (VIRTUAL_LEADER_GAP_MAX + ell):
+                gap, v_a = VIRTUAL_LEADER_GAP_MAX, max(v_a, v)
+            else:
+                d = front_edge - (float(record["last_s"]) + float(record["cosim_data"]["length"]))
+                gap = min(VIRTUAL_LEADER_GAP_MAX, max(d, 1.0 / rho_a - ell, VIRTUAL_LEADER_GAP_MIN))
+            s_star = p["min_gap"] + max(0.0, v * p["tau"] + v * (v - v_a) / (2.0 * math.sqrt(p["accel"] * p["decel"])))
+            acc = p["accel"] * (1.0 - (v / v0) ** p["delta"] - (s_star / gap) ** 2)
+            cosim_id = record["cosim_data"]["id"]
+            sigma = self._noise_sigma(record)
+            if sigma and record["hold_substeps"] <= 0:
+                # the vehicle's own noise stream, as apply_idm_noise draws it
+                rng = self._noise_rngs.get(cosim_id)
+                if rng is None:
+                    rng = np.random.default_rng((self._noise_seed, int(cosim_id)) if (self._noise_seed is not None)
+                                                else (int(cosim_id),))
+                    self._noise_rngs[cosim_id] = rng
+                acc += float(rng.normal(0.0, sigma))
+            try:
+                self.conn.vehicle.setSpeed(veh_id, max(0.0, v + acc * dt))
+            except Exception:
+                continue
+            new_lead_ids.add(cosim_id)
+            self.lead_controlled[cosim_id] = True
+        return new_lead_ids
 
     def apply_idm_noise(self):
         """Perturb every human driver's acceleration by N(0, idm_sigma) m/s^2.

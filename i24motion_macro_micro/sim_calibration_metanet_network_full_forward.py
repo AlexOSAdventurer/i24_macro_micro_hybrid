@@ -52,6 +52,7 @@ import argparse
 import json
 import math
 import os
+import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -67,7 +68,7 @@ PARAMS = list(net.BOUNDS)  # tau_s, eta_km2_per_h, kappa_veh_per_km_lane, v_free
 # data's standstill densities are ~60-90 veh/km/lane (up to ~135 at the tight end),
 # so the bounds leave room on both sides.
 RHO_MAX = "rho_max_veh_per_km_lane"
-RHO_MAX_BOUNDS = (40.0, 200.0)
+RHO_MAX_BOUNDS = (30.0, 200.0)
 ALL_PARAMS = PARAMS + [RHO_MAX]
 DT = torch.float64
 
@@ -150,6 +151,10 @@ class Topology:
         self.has_ramp_pred = (Pr.sum(0) > 0)
         self.main_x = list(g.interior)
         self.main_idx = torch.tensor([idx[f"m{x}"] for x in g.interior], dtype=torch.long)
+        # METANET origin queues (set by the caller, --origin-queue): with the supply
+        # constraint, upstream / on-ramp demand the first cell cannot accept waits in a
+        # point queue and enters later, instead of being discarded (see simulate).
+        self.origin_queue = False
 
 
 class WindowBatch:
@@ -233,9 +238,23 @@ class ParamMap:
 # --------------------------------------------------------------------------- #
 # Simulator (paper units: veh/km, km/h, veh/h, km, h)
 # --------------------------------------------------------------------------- #
-def simulate(topo: Topology, wb: WindowBatch, p: torch.Tensor, md: torch.Tensor, d_s: float, supply: bool = False):
+def simulate(topo: Topology, wb: WindowBatch, p: torch.Tensor, md: torch.Tensor, d_s: float, supply: bool = False,
+             bptt_steps: Optional[int] = None, return_queue: bool = False):
     """Batched forward simulation; returns rho, v of shape [B, T+1, C]. With
-    ``supply`` the receiving-flow limit of METANETParams.rho_max (column 6 of p)."""
+    ``supply`` the receiving-flow limit of METANETParams.rho_max (column 6 of p).
+
+    ``bptt_steps``: truncated backpropagation -- every that many steps the state is
+    detached from the graph (values unchanged), so gradients only follow the last
+    <= bptt_steps steps of sensitivity. Used for the noisy rollout of --learn-noise:
+    through 900+ steps of noisy stop-and-go the full gradient grows chaotically (norms
+    of 10^2-10^3 vs ~0.1-1 for eq. 5, random direction) and drove the fit off course.
+
+    ``topo.origin_queue`` (supply only): METANET origin queues at the upstream end
+    and each on-ramp. Per step the origin offers its arrivals plus its queue,
+    d + w/T; min(that, the receiving cell's supply) enters; w += T (d - entered).
+    Without it the excess was discarded -- 21-25% of westbound's upstream demand
+    vanished in the peak hours. ``return_queue``: also return the queues
+    [B, T+1, 1 + on-ramps] (vehicles; upstream first)."""
     tau, eta, kap, vf, rc, alpha = (p[:, j] for j in range(6))
     rho_max = p[:, 6] if supply else None
     dh = d_s / 3600.0
@@ -252,7 +271,20 @@ def simulate(topo: Topology, wb: WindowBatch, p: torch.Tensor, md: torch.Tensor,
         gap = torch.clamp(rho_max - rc, min=1e-6)
     rho, v = wb.rho0, wb.v0
     rhos, vs = [rho], [v]
+    queue = supply and topo.origin_queue
+    B = rho.shape[0]
+    w_up = torch.zeros(B, 1, dtype=DT)
+    w_on = torch.zeros(B, len(topo.onramps), dtype=DT)
+    ws = [torch.cat([w_up, w_on], 1)]
+    shorts = []          # per step: max(0, demand - receiving supply) per origin (veh/h)
     for t in range(wb.T):
+        if bptt_steps and t > 0 and t % bptt_steps == 0:
+            rho, v = rho.detach(), v.detach()
+            w_up, w_on = w_up.detach(), w_on.detach()
+            # Tried keeping the queues attached (so a queue penalty sees the whole build-up):
+            # the queue feeds segment 1's inflow and back, which reconnects the chaotic chain
+            # the truncation cuts (grad norm median 3e6). The penalty is local instead
+            # (entry shortfall, see queue_penalty).
         q = rho * v
         if not supply:
             inflow = q @ topo.S
@@ -274,9 +306,25 @@ def simulate(topo: Topology, wb: WindowBatch, p: torch.Tensor, md: torch.Tensor,
             inflow = F.sum(1)
             outflow = F.sum(2) + torch.where(no_succ, q, torch.zeros_like(q))
             ext = torch.zeros_like(q)
-            ext = ext.index_add(1, first, torch.minimum(wb.q_in[:, t:t + 1], S[:, first]))
-            if topo.onramps:
-                ext = ext.index_add(1, topo.on_idx, torch.minimum(wb.ramp_q[:, t, :], S[:, topo.on_idx]))
+            if not queue:
+                ext = ext.index_add(1, first, torch.minimum(wb.q_in[:, t:t + 1], S[:, first]))
+                if topo.onramps:
+                    ext = ext.index_add(1, topo.on_idx, torch.minimum(wb.ramp_q[:, t, :], S[:, topo.on_idx]))
+            else:
+                # origin queues: offer arrivals + queue, admit up to the supply, keep the rest
+                d_up = wb.q_in[:, t:t + 1]
+                ent_up = torch.minimum(d_up + w_up / dh, S[:, first])         # first: 1-element index -> [B, 1]
+                w_up = w_up + dh * (d_up - ent_up)
+                ext = ext.index_add(1, first, ent_up)
+                sh = [torch.clamp(d_up - S[:, first], min=0.0)]
+                if topo.onramps:
+                    d_on = wb.ramp_q[:, t, :]
+                    ent_on = torch.minimum(d_on + w_on / dh, S[:, topo.on_idx])
+                    w_on = w_on + dh * (d_on - ent_on)
+                    ext = ext.index_add(1, topo.on_idx, ent_on)
+                    sh.append(torch.clamp(d_on - S[:, topo.on_idx], min=0.0))
+                if return_queue:
+                    shorts.append(torch.cat(sh, 1))
             rho_new = rho + (dh / L) * (inflow + ext - outflow)
 
         rl = rho / lam
@@ -308,7 +356,29 @@ def simulate(topo: Topology, wb: WindowBatch, p: torch.Tensor, md: torch.Tensor,
         v = torch.clamp(v_new, min=0.0)
         rhos.append(rho)
         vs.append(v)
+        if return_queue:
+            ws.append(torch.cat([w_up, w_on], 1))
+    # return torch.stack(rhos, 1), torch.stack(vs, 1)
+    if return_queue:
+        # (rho, v, queues [B, T+1, origins] vehicles, entry shortfall [B, T, origins] veh/h)
+        short = (torch.stack(shorts, 1) if shorts
+                 else torch.zeros(B, wb.T, 1 + len(topo.onramps), dtype=DT))
+        return torch.stack(rhos, 1), torch.stack(vs, 1), torch.stack(ws, 1), short
     return torch.stack(rhos, 1), torch.stack(vs, 1)
+
+
+# Learned process noise (--learn-noise): one sigma per road, bounded like the other
+# parameters (sigmoid of an unconstrained raw value).
+NOISE_BOUNDS = (0.0, 40.0)   # km/h accumulated over one minute by a 100 m cell
+
+
+def noise_sigma(nraw: torch.Tensor) -> torch.Tensor:
+    return NOISE_BOUNDS[0] + (NOISE_BOUNDS[1] - NOISE_BOUNDS[0]) * torch.sigmoid(nraw)
+
+
+def noise_raw_from(sigma_kmh: float) -> torch.Tensor:
+    f = min(max((sigma_kmh - NOISE_BOUNDS[0]) / (NOISE_BOUNDS[1] - NOISE_BOUNDS[0]), 1e-6), 1 - 1e-6)
+    return torch.tensor(math.log(f / (1 - f)), dtype=DT)
 
 
 def speed_noise_draws(topo: Topology, wb: WindowBatch, d_s: float, speed_noise_kmh: float, seed: int) -> torch.Tensor:
@@ -550,6 +620,83 @@ def smoothness_penalty(pm: "ParamMap", topo: "Topology", p: torch.Tensor) -> tor
     return (torch.sqrt(d ** 2 + SMOOTH_EPS ** 2) - SMOOTH_EPS).mean() * (SMOOTH_REF_M / seg_m)
 
 
+# Capacity floor: a segment's per-lane capacity rho* v* exp(-1/alpha) may not fall
+# below what the road is observed to carry there. Without it westbound settled at a
+# median 1047 veh/h/lane against observed 1300-1750 (eq. 5's speed weight of 20
+# lets the fit trade throughput for congested speeds), so simulated queues outlived
+# the data's and the boundaries discarded 21-25% of upstream demand in the peak.
+def capacity_floor_targets(grids: List["net.NetworkGrid"], X: List[int], frac: float, pct: float) -> torch.Tensor:
+    """Per interior mainline segment (topo.main_idx order): frac x the pct-th percentile
+    of the observed flow per lane over all days (veh/h/lane)."""
+    q_lane = np.concatenate([g.q[1:, X] / g.lam_main[X][None, :] for g in grids], 0)
+    return torch.tensor(frac * np.percentile(q_lane, pct, axis=0), dtype=DT)
+
+
+def capacity_floor_penalty(topo: "Topology", p: torch.Tensor, floor: torch.Tensor) -> torch.Tensor:
+    """Mean over mainline segments of (shortfall of capacity below its floor / floor)^2."""
+    idx = topo.main_idx
+    cap = p[idx, 4] * p[idx, 3] * torch.exp(-1.0 / p[idx, 5])      # rho* v* e^(-1/alpha), veh/h/lane
+    return (torch.clamp(floor - cap, min=0.0) / floor).pow(2).mean()
+
+
+# Entry penalty: the measured upstream / on-ramp flows DID enter the real road, so the
+# real origin queues are zero. eq. 5 only scores the road's interior, where B
+# (--origin-queue) matched density and speed well while ~800 veh/h of upstream demand
+# piled up in the queue (2,600-3,400 vehicles by 09:50): its entrance segments were
+# capped at ~880 veh/h/lane against ~1,450 carried in reality, and nothing in the loss
+# saw it. Penalising the queue itself failed: truncated backprop sees only the last few
+# minutes of its build-up, and keeping it attached reconnects the chaotic chain. The
+# penalty is LOCAL instead: per step and origin, how far the measured demand exceeds
+# the receiving segment's supply, mean (max(0, d - S) / ENTRY_SCALE_VEH_H)^2 -- zero
+# exactly when the entrance can take the real demand.
+# QUEUE_SCALE_VEH = 100.0
+ENTRY_SCALE_VEH_H = 500.0
+
+
+# def queue_penalty(queues: torch.Tensor) -> torch.Tensor:
+#     """queues [B, T+1, origins] (vehicles) -> mean (w / QUEUE_SCALE_VEH)^2."""
+#     return (queues[:, 1:] / QUEUE_SCALE_VEH).pow(2).mean()
+def queue_penalty(shortfall: torch.Tensor) -> torch.Tensor:
+    """entry shortfall [B, T, origins] (veh/h) -> mean (shortfall / ENTRY_SCALE_VEH_H)^2."""
+    return (shortfall / ENTRY_SCALE_VEH_H).pow(2).mean()
+
+
+# Supply consistency: wherever the data shows a segment carrying flow q at per-lane
+# density rho, the model's supply (receiving flow) at rho must allow it. A parameter-
+# space penalty on data points -- no simulation gradient, so the chaotic dynamics
+# cannot destabilise it (the queue and entry-shortfall penalties could not be
+# optimised: gradient norms 1e4-1e9, no progress). B's entrance segments carried
+# ~870 veh/h/lane at 28 veh/km/lane where their supply line allowed ~600, so the
+# upstream demand queued. Applied only where a supply shortfall queues vehicles: the
+# first segments and the on-ramp merge segments; exceedances within ``tol`` ignored.
+SUPPLY_CONS_SCALE = 200.0     # veh/h/lane
+
+
+def supply_consistency_data(grids: List["net.NetworkGrid"], topo: "Topology", n_entrance: int,
+                            every: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[int]]:
+    """(positions in topo.main_idx [S], observed per-lane density [S, M], per-lane flow
+    [S, M], segment numbers) for the first ``n_entrance`` interior segments and every
+    segment an on-ramp feeds, sampled every ``every`` steps over all days."""
+    g0 = grids[0]
+    X = list(topo.main_x)
+    segs = sorted(set(X[:n_entrance]) | {x for x in g0.onramps.values() if x in X})
+    pos = [X.index(x) for x in segs]
+    rho = np.stack([np.concatenate([g.rho[1::every, x] / g.lam_main[x] for g in grids]) for x in segs])
+    q = np.stack([np.concatenate([g.q[1::every, x] / g.lam_main[x] for g in grids]) for x in segs])
+    return torch.tensor(pos, dtype=torch.long), torch.tensor(rho, dtype=DT), torch.tensor(q, dtype=DT), segs
+
+
+def supply_consistency_penalty(topo: "Topology", p: torch.Tensor, pos: torch.Tensor, rho_obs: torch.Tensor,
+                               q_obs: torch.Tensor, tol: float) -> torch.Tensor:
+    """mean (max(0, q_obs - (1 + tol) S(rho_obs)) / SUPPLY_CONS_SCALE)^2 with the per-lane
+    supply line S = cap min(1, max(0, (rho_max - rho) / (rho_max - rho*)))."""
+    idx = topo.main_idx[pos]
+    vf, rc, alpha, rmax = p[idx, 3:4], p[idx, 4:5], p[idx, 5:6], p[idx, 6:7]
+    cap = rc * vf * torch.exp(-1.0 / alpha)
+    S = cap * torch.clamp((rmax - rho_obs) / torch.clamp(rmax - rc, min=1e-6), 0.0, 1.0)
+    return (torch.clamp(q_obs - (1.0 + tol) * S, min=0.0) / SUPPLY_CONS_SCALE).pow(2).mean()
+
+
 def wave_stats_np(v: np.ndarray, d_s: float) -> dict:
     """Plain-numpy wave summary of speeds v [T, X] (km/h) for the report: amplitude of
     speed minus its 10-minute mean where congested, and median dominant period."""
@@ -659,7 +806,12 @@ def fit(topo, pm, grids, stages, iters, raw0, md0, log_prefix,
         wave_weight: float = 0.0, wave_min_window: float = 30.0,
         checkpoint=None, wave_speed_weight: float = 0.0, speed_dist_weight: float = 0.0,
         smooth_weight: float = 0.0, speed_noise_kmh: float = 0.0,
-        noise_seed: int = 0) -> Tuple[torch.Tensor, torch.Tensor, float, List]:
+        noise_seed: int = 0, learn_noise: bool = False, noise_bptt_steps: Optional[int] = None,
+        noise_lr: Optional[float] = None, backend: str = "torch", spike_factor: float = 0.0,
+        patience: int = 0, lr_min_frac: Optional[float] = None, cap_floor: Optional[torch.Tensor] = None,
+        cap_floor_weight: float = 0.0, bptt_steps: Optional[int] = None,
+        queue_weight: float = 0.0, supply_cons=None,
+        supply_cons_weight: float = 0.0) -> Tuple[torch.Tensor, torch.Tensor, float, List, float]:
     """Fit the parameters over the window stages. ``optimizer``:
 
     * "lbfgs": L-BFGS with a strong-Wolfe line search (default). Fast on smooth
@@ -677,7 +829,42 @@ def fit(topo, pm, grids, stages, iters, raw0, md0, log_prefix,
     i.e. how fast and how coherently waves travel upstream -- in the same stages, plus
     ``speed_dist_weight`` x speed_dist_loss (sorted congested speeds: missing dips and
     missing recoveries) in the same stages, plus ``smooth_weight`` x
-    smoothness_penalty (neighbouring segments' parameters) in every stage.
+    smoothness_penalty (neighbouring segments' parameters) in every stage, plus
+    ``cap_floor_weight`` x capacity_floor_penalty against ``cap_floor`` (per-lane
+    capacity floors per mainline segment) in every stage.
+
+    Process noise: with ``speed_noise_kmh`` > 0 and not ``learn_noise``, every
+    simulation carries that fixed noise (one draw per stage). With ``learn_noise``,
+    sigma (initialised at ``speed_noise_kmh``) is a fitted parameter, and stages with
+    wave terms run TWO simulations per evaluation: a noise-free one scored by eq. (5)
+    (point-by-point fit of the mean traffic state: noise can only add error there, so
+    it must not see the noise or it would drive sigma to 0) and a noisy one, sigma x
+    the stage's fixed draws, scored by the wave / wave-speed / speed-distribution
+    terms (the statistics noise is meant to reproduce). Sigma's gradient therefore
+    comes from the wave terms only. Stages without wave terms run the noise-free
+    simulation only and leave sigma unchanged. The noisy simulation's gradients are
+    truncated to ``noise_bptt_steps`` (see simulate); ``noise_lr`` is sigma's Adam
+    learning rate (default ``lr``). ``bptt_steps`` truncates the main (eq. 5)
+    simulation's gradients the same way: starting at 06:20 in congestion, full
+    backpropagation through 15-70 minute windows exploded (median norms 10^2-10^9)
+    in every ablation variant, deterministic or not. ``queue_weight`` x queue_penalty
+    (with origin queues): the main simulation's origin queues should stay empty.
+    ``supply_cons_weight`` x supply_consistency_penalty, ``supply_cons`` = (positions,
+    rho_obs, q_obs, tol): observed flows must fit under the model's supply line.
+
+    ``backend``: "torch" (this module's simulate and loss terms, autograd) or "jax"
+    (metanet_forward_jax: the same arithmetic jit-compiled, ~10-20x faster on one
+    core; loss and gradients come back as numpy and are written into the parameters'
+    .grad, so Adam, clipping, best-tracking and checkpoints are unchanged).
+
+    Adam safeguards: ``spike_factor`` > 0 discards a step whose pre-clip gradient norm
+    exceeds that multiple of the median of the previous 50 (rare chaotic gradient
+    spikes, e.g. 4e9 vs a median of 0.4, otherwise steer a clipped step in a random
+    direction); ``lr_min_frac`` cosine-decays the learning rate over each stage to that
+    fraction of ``lr`` (later steps settle instead of wandering); ``patience`` > 0 ends
+    a stage once its best has not improved for that many steps.
+
+    Returns (raw, md_raw, best loss, history, sigma km/h -- 0 without noise).
 
     ``checkpoint(stage_index, minutes, iteration, loss, best_loss, raw, md_raw, best_raw,
     best_md)``, if given, is called after every Adam step (every L-BFGS evaluation)
@@ -685,6 +872,8 @@ def fit(topo, pm, grids, stages, iters, raw0, md0, log_prefix,
     """
     raw = raw0.clone().requires_grad_(True)
     md_raw = md0.clone().requires_grad_(True)
+    nraw = noise_raw_from(speed_noise_kmh).requires_grad_(True) if learn_noise else None
+    params = [raw, md_raw] + ([nraw] if learn_noise else [])
     d_s = grids[0].d_s
     X = topo.main_x
     scale = (max(float(np.max(g.v[1:, X])) for g in grids), max(float(np.max(g.rho[1:, X])) for g in grids),
@@ -694,14 +883,24 @@ def fit(topo, pm, grids, stages, iters, raw0, md0, log_prefix,
     for stage_index, minutes in enumerate(stages):
         wins, W = windows_of(grids, minutes)
         wb = WindowBatch([w for _, _, w in wins], topo)
-        if speed_noise_kmh > 0:
-            wb.noise = speed_noise_draws(topo, wb, d_s, speed_noise_kmh, noise_seed + 1000 * stage_index)
+        stage_seed = noise_seed + 1000 * stage_index
+        # if speed_noise_kmh > 0:
+        #     wb.noise = speed_noise_draws(topo, wb, d_s, speed_noise_kmh, noise_seed + 1000 * stage_index)
+        if speed_noise_kmh > 0 and not learn_noise:
+            wb.noise = speed_noise_draws(topo, wb, d_s, speed_noise_kmh, stage_seed)   # fixed sigma, every simulation
         if optimizer == "adam":
-            opt = torch.optim.Adam([raw, md_raw], lr=lr)
+            # opt = torch.optim.Adam([raw, md_raw], lr=lr)
+            groups = [{"params": [raw, md_raw]}]
+            if learn_noise:
+                groups.append({"params": [nraw], "lr": noise_lr if noise_lr is not None else lr})
+            opt = torch.optim.Adam(groups, lr=lr)
         else:
-            opt = torch.optim.LBFGS([raw, md_raw], lr=1.0, max_iter=iters, history_size=20,
+            # opt = torch.optim.LBFGS([raw, md_raw], lr=1.0, max_iter=iters, history_size=20,
+            #                         line_search_fn="strong_wolfe", tolerance_grad=1e-9, tolerance_change=1e-12)
+            opt = torch.optim.LBFGS(params, lr=1.0, max_iter=iters, history_size=20,
                                     line_search_fn="strong_wolfe", tolerance_grad=1e-9, tolerance_change=1e-12)
-        best = {"loss": float("inf"), "raw": raw.detach().clone(), "md": md_raw.detach().clone()}
+        best = {"loss": float("inf"), "raw": raw.detach().clone(), "md": md_raw.detach().clone(),
+                "nraw": nraw.detach().clone() if learn_noise else None}
         evals = [0]
         long_enough = minutes >= wave_min_window
         use_wave = wave_weight > 0 and long_enough
@@ -712,6 +911,28 @@ def fit(topo, pm, grids, stages, iters, raw0, md0, log_prefix,
         use_dist = speed_dist_weight > 0 and long_enough
         emp_dist = speed_dist_features(wb.obs_v[:, 1:], d_s) if use_dist else None
         use_smooth = smooth_weight > 0
+        use_floor = cap_floor_weight > 0 and cap_floor is not None
+        use_qpen = queue_weight > 0 and topo.origin_queue and pm.supply
+        use_scons = supply_cons_weight > 0 and supply_cons is not None and pm.supply
+        # Learned noise: a second, noisy simulation for the wave terms (none in stages without them).
+        use_noisy = learn_noise and (use_wave or use_speed or use_dist)
+        unit_noise = speed_noise_draws(topo, wb, d_s, 1.0, stage_seed) if use_noisy else None
+        if backend == "jax":
+            import metanet_forward_jax as mfj
+            t_compile = time.time()
+            jax_value, jax_value_grad = mfj.make_stage(
+                sys.modules[__name__], topo, pm, wb, d_s, scale,
+                weights=dict(wave=wave_weight, speed=wave_speed_weight, dist=speed_dist_weight, smooth=smooth_weight),
+                emp=dict(wave=emp_feat, speed=emp_speed, dist=emp_dist), gap=gap,
+                fixed_noise=wb.noise if (speed_noise_kmh > 0 and not learn_noise) else None,
+                unit_noise=unit_noise, learn_noise=learn_noise, bptt_steps=noise_bptt_steps, use_smooth=use_smooth,
+                cap_floor=cap_floor if use_floor else None, cap_floor_weight=cap_floor_weight,
+                det_bptt_steps=bptt_steps, queue_weight=queue_weight if use_qpen else 0.0,
+                supply_cons=supply_cons if use_scons else None, supply_cons_weight=supply_cons_weight)
+
+        def jax_args():
+            return (raw.detach().numpy(), md_raw.detach().numpy(),
+                    nraw.detach().numpy() if learn_noise else np.zeros(()))
 
         # def total(rho, v):
         #     """(total loss, eq. 5 part, wave part)."""
@@ -728,63 +949,149 @@ def fit(topo, pm, grids, stages, iters, raw0, md0, log_prefix,
         #     wv = wave_loss(vm, emp_feat, d_s) if emp_feat is not None else zero
         #     ws = wave_speed_loss(vm, emp_speed, d_s) if emp_speed is not None else zero
         #     return base + wave_weight * wv + wave_speed_weight * ws, base, wv, ws
-        def total(rho, v, p):
+        def total(rho, v, p, v_wave=None, queues=None):
             """(total loss, eq. 5 part, wave part, wave-speed part, speed-distribution
-            part, smoothness part) -- the parts unweighted."""
+            part, smoothness part, capacity-floor part, queue part) -- the parts
+            unweighted. eq. 5 scores (rho, v); the wave terms score ``v_wave`` (the
+            noisy simulation's speeds) when given, else v; ``queues`` are the main
+            simulation's origin queues."""
             base = loss_fn(topo, wb, rho, v, scale)
             zero = torch.zeros((), dtype=DT)
-            vm = v[:, 1:, topo.main_idx]
+            vm = (v if v_wave is None else v_wave)[:, 1:, topo.main_idx]
             wv = wave_loss(vm, emp_feat, d_s) if emp_feat is not None else zero
             ws = wave_speed_loss(vm, emp_speed, d_s, gap) if emp_speed is not None else zero
             wd = speed_dist_loss(vm, emp_dist) if emp_dist is not None else zero
             sm = smoothness_penalty(pm, topo, p) if use_smooth else zero
+            cf = capacity_floor_penalty(topo, p, cap_floor) if use_floor else zero
+            qp = queue_penalty(queues) if (use_qpen and queues is not None) else zero
+            sc = supply_consistency_penalty(topo, p, *supply_cons) if use_scons else zero
             return (base + wave_weight * wv + wave_speed_weight * ws + speed_dist_weight * wd
-                    + smooth_weight * sm, base, wv, ws, wd, sm)
+                    + smooth_weight * sm + cap_floor_weight * cf + queue_weight * qp + supply_cons_weight * sc,
+                    base, wv, ws, wd, sm, cf, qp, sc)
+
+        def rollout_parts(p, md):
+            """total()'s parts for parameters (p, md) and the current sigma: one
+            simulation, or with learned noise the noise-free + noisy pair."""
+            # rho, v = simulate(topo, wb, p, md, d_s, pm.supply)
+            # rho, v = simulate(topo, wb, p, md, d_s, pm.supply, bptt_steps=bptt_steps)
+            queues = None
+            if use_qpen:
+                rho, v, _, queues = simulate(topo, wb, p, md, d_s, pm.supply, bptt_steps=bptt_steps,
+                                             return_queue=True)       # queues := entry shortfall (queue_penalty)
+            else:
+                rho, v = simulate(topo, wb, p, md, d_s, pm.supply, bptt_steps=bptt_steps)
+            if not use_noisy:
+                return total(rho, v, p, queues=queues)
+            wb.noise = noise_sigma(nraw) * unit_noise
+            try:
+                # _, v_noisy = simulate(topo, wb, p, md, d_s, pm.supply)
+                _, v_noisy = simulate(topo, wb, p, md, d_s, pm.supply, bptt_steps=noise_bptt_steps)
+            finally:
+                wb.noise = None
+            return total(rho, v, p, v_wave=v_noisy, queues=queues)
+
+        def current_sigma(which=None):
+            if learn_noise:
+                return float(noise_sigma((nraw if which is None else which).detach()))
+            return float(speed_noise_kmh)
+
+        def parts_now():
+            """[total, eq5, wave, wave speed, speed dist, smooth, capacity floor, entry, supply consistency]."""
+            if backend == "jax":
+                tot_, parts_ = jax_value(*jax_args())
+                return [float(tot_)] + [float(x) for x in parts_]
+            with torch.no_grad():
+                p_, md_ = pm.bounded(raw, md_raw)
+                return [float(x) for x in rollout_parts(p_, md_)]
 
         def closure():
             opt.zero_grad()
-            p, md = pm.bounded(raw, md_raw)
-            rho, v = simulate(topo, wb, p, md, d_s, pm.supply)
-            loss = total(rho, v, p)[0]
-            if torch.isfinite(loss):
-                loss.backward()
+            if backend == "jax":
+                (tot_, _), grads_ = jax_value_grad(*jax_args())
+                loss = torch.tensor(float(tot_), dtype=DT)
+                finite = bool(torch.isfinite(loss))
+                if finite:
+                    raw.grad = torch.from_numpy(np.array(grads_[0], dtype=np.float64))
+                    md_raw.grad = torch.tensor(float(grads_[1]), dtype=DT)
+                    if learn_noise:
+                        nraw.grad = torch.tensor(float(grads_[2]), dtype=DT)
+            else:
+                p, md = pm.bounded(raw, md_raw)
+                # rho, v = simulate(topo, wb, p, md, d_s, pm.supply)
+                # loss = total(rho, v, p)[0]
+                loss = rollout_parts(p, md)[0]
+                finite = bool(torch.isfinite(loss))
+                if finite:
+                    loss.backward()
+            if finite:
                 # A non-finite gradient would turn the parameters into NaN at the next step
                 # (every later loss non-finite, the run silently stuck at its start).
-                for t_ in (raw, md_raw):
+                # for t_ in (raw, md_raw):
+                for t_ in params:
                     if t_.grad is not None and not bool(torch.isfinite(t_.grad).all()):
                         print(f"{log_prefix}: non-finite gradient zeroed", flush=True)
                         t_.grad = torch.nan_to_num(t_.grad, nan=0.0, posinf=0.0, neginf=0.0)
                 lv = float(loss.detach())
                 if lv < best["loss"]:
-                    best.update(loss=lv, raw=raw.detach().clone(), md=md_raw.detach().clone())
+                    best.update(loss=lv, raw=raw.detach().clone(), md=md_raw.detach().clone(),
+                                nraw=nraw.detach().clone() if learn_noise else None)
             else:
                 loss = torch.tensor(1e30, dtype=DT, requires_grad=False)
-                raw.grad = torch.zeros_like(raw)
-                md_raw.grad = torch.zeros_like(md_raw)
+                # raw.grad = torch.zeros_like(raw)
+                # md_raw.grad = torch.zeros_like(md_raw)
+                for t_ in params:
+                    t_.grad = torch.zeros_like(t_)
             evals[0] += 1
             last_loss[0] = float(loss.detach())
             if checkpoint is not None and optimizer != "adam":
                 checkpoint(stage_index, minutes, evals[0], last_loss[0], best["loss"], raw.detach(), md_raw.detach(),
-                           best["raw"], best["md"])
+                           best["raw"], best["md"], noise_kmh=current_sigma(),
+                           best_noise_kmh=current_sigma(best["nraw"]))
             return loss
 
         last_loss = [float("nan")]
 
         t = time.time()
-        with torch.no_grad():
-            p, md = pm.bounded(raw, md_raw)
-            start_parts = [float(x) for x in total(*simulate(topo, wb, p, md, d_s, pm.supply), p)]
-            start = start_parts[0]
+        grad_norms: List[float] = []   # pre-clip gradient norms (Adam), for the stage line
+        sigma_start = current_sigma()
+        # with torch.no_grad():
+        #     p, md = pm.bounded(raw, md_raw)
+        #     start_parts = [float(x) for x in rollout_parts(p, md)]
+        start_parts = parts_now()       # (JAX: also compiles the stage's functions)
+        start = start_parts[0]
+        compile_s = round(time.time() - t_compile, 1) if backend == "jax" else None
+        skipped, stopped_at = 0, None
+        sched = (torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=iters, eta_min=lr * lr_min_frac)
+                 if optimizer == "adam" and lr_min_frac else None)
         try:
             if optimizer == "adam":
+                prev_best, since_best = float("inf"), 0
                 for it in range(1, iters + 1):
                     closure()
-                    torch.nn.utils.clip_grad_norm_([raw, md_raw], clip_grad)
-                    opt.step()
+                    # torch.nn.utils.clip_grad_norm_([raw, md_raw], clip_grad)
+                    gnorm = float(torch.nn.utils.clip_grad_norm_(params, clip_grad))
+                    recent = grad_norms[-50:]
+                    grad_norms.append(gnorm)
+                    # opt.step()
+                    if spike_factor and len(recent) >= 20 and gnorm > spike_factor * float(np.median(recent)):
+                        opt.zero_grad()      # discard the spike step (Adam's moments untouched)
+                        skipped += 1
+                    else:
+                        opt.step()
+                    if sched is not None:
+                        sched.step()
                     if checkpoint is not None:
                         # The parameters after this step; its loss is the one just evaluated (before the step).
                         checkpoint(stage_index, minutes, it, last_loss[0], best["loss"], raw.detach(), md_raw.detach(),
-                                   best["raw"], best["md"])
+                                   best["raw"], best["md"], noise_kmh=current_sigma(),
+                                   best_noise_kmh=current_sigma(best["nraw"]))
+                    if best["loss"] < prev_best:
+                        prev_best, since_best = best["loss"], 0
+                    else:
+                        since_best += 1
+                    if patience and since_best >= patience:
+                        stopped_at = it
+                        break
             else:
                 opt.step(closure)
         except RuntimeError as exc:  # pragma: no cover - keep the best parameters
@@ -792,10 +1099,13 @@ def fit(topo, pm, grids, stages, iters, raw0, md0, log_prefix,
         with torch.no_grad():
             raw.copy_(best["raw"])
             md_raw.copy_(best["md"])
+            if learn_noise:
+                nraw.copy_(best["nraw"])
         loss_val = best["loss"]
-        with torch.no_grad():
-            p, md = pm.bounded(raw, md_raw)
-            end_parts = [float(x) for x in total(*simulate(topo, wb, p, md, d_s, pm.supply), p)]
+        # with torch.no_grad():
+        #     p, md = pm.bounded(raw, md_raw)
+        #     end_parts = [float(x) for x in rollout_parts(p, md)]
+        end_parts = parts_now()
         history.append({"window_minutes": minutes, "windows": len(wins), "loss_start": start, "loss_end": loss_val,
                         "eq5_start": start_parts[1], "eq5_end": end_parts[1],
                         "wave_start": start_parts[2], "wave_end": end_parts[2], "wave_weight": wave_weight if use_wave else 0.0,
@@ -805,6 +1115,19 @@ def fit(topo, pm, grids, stages, iters, raw0, md0, log_prefix,
                         "speed_dist_weight": speed_dist_weight if use_dist else 0.0,
                         "smooth_start": start_parts[5], "smooth_end": end_parts[5],
                         "smooth_weight": smooth_weight,
+                        "capacity_floor_start": start_parts[6], "capacity_floor_end": end_parts[6],
+                        "capacity_floor_weight": cap_floor_weight if use_floor else 0.0,
+                        "entry_shortfall_start": start_parts[7], "entry_shortfall_end": end_parts[7],
+                        "supply_consistency_start": start_parts[8], "supply_consistency_end": end_parts[8],
+                        "supply_consistency_weight": supply_cons_weight if use_scons else 0.0,
+                        "queue_weight": queue_weight if use_qpen else 0.0,
+                        "speed_noise_kmh_start": sigma_start, "speed_noise_kmh_end": current_sigma(),
+                        "speed_noise_learned": bool(learn_noise), "two_rollouts": bool(use_noisy),
+                        "noise_bptt_steps": noise_bptt_steps if use_noisy else None,
+                        "grad_norm_median": float(np.median(grad_norms)) if grad_norms else None,
+                        "grad_norm_max": float(np.max(grad_norms)) if grad_norms else None,
+                        "spike_steps_skipped": skipped, "stopped_early_at": stopped_at,
+                        "backend": backend, "compile_seconds": compile_s,
                         "evaluations": evals[0], "seconds": round(time.time() - t, 1)})
         parts = [f"eq5 {start_parts[1]:.4g} -> {end_parts[1]:.4g}"]
         if use_wave:
@@ -815,10 +1138,47 @@ def fit(topo, pm, grids, stages, iters, raw0, md0, log_prefix,
             parts.append(f"speed dist {start_parts[4]:.4g} -> {end_parts[4]:.4g}")
         if use_smooth:
             parts.append(f"smooth {start_parts[5]:.4g} -> {end_parts[5]:.4g}")
-        wave_txt = f" [{', '.join(parts)}]" if (use_wave or use_speed or use_dist or use_smooth) else ""
+        if use_floor:
+            parts.append(f"capacity floor {start_parts[6]:.4g} -> {end_parts[6]:.4g}")
+        if use_qpen:
+            parts.append(f"entry shortfall {start_parts[7]:.4g} -> {end_parts[7]:.4g}")
+        if use_scons:
+            parts.append(f"supply consistency {start_parts[8]:.4g} -> {end_parts[8]:.4g}")
+        if learn_noise:
+            parts.append(f"noise sigma {sigma_start:.2f} -> {current_sigma():.2f} km/h"
+                         + ("" if use_noisy else " (no wave terms: not fitted)"))
+        if grad_norms:
+            parts.append(f"grad norm median {np.median(grad_norms):.3g} max {np.max(grad_norms):.3g}"
+                         + (f", {skipped} spike steps skipped" if skipped else ""))
+        if stopped_at:
+            parts.append(f"stopped at step {stopped_at}: no improvement for {patience} steps")
+        wave_txt = f" [{', '.join(parts)}]" if (use_wave or use_speed or use_dist or use_smooth or learn_noise
+                                               or use_floor or use_qpen or use_scons or grad_norms) else ""
         print(f"{log_prefix} stage {minutes:g} min ({len(wins)} windows of {W} steps): loss {start:.4g} -> "
               f"{loss_val:.4g}{wave_txt} in {evals[0]} evaluations, {time.time() - t:.0f} s", flush=True)
-    return raw.detach(), md_raw.detach(), loss_val, history
+    # return raw.detach(), md_raw.detach(), loss_val, history
+    sigma = float(noise_sigma(nraw.detach())) if learn_noise else float(speed_noise_kmh)
+    return raw.detach(), md_raw.detach(), loss_val, history, sigma
+
+
+def torch_run(w: "net.NetworkGrid", topo: Topology, p: torch.Tensor, md: torch.Tensor, supply: bool):
+    """(rho, v, origin queues) of one noise-free window with this script's simulator:
+    rho, v [K+1, interior mainline], queues [K+1, 1 + on-ramps] (vehicles)."""
+    wb = WindowBatch([w], topo)
+    with torch.no_grad():
+        rho, v, q, _ = simulate(topo, wb, p, md, w.d_s, supply, return_queue=True)
+    return rho[0][:, topo.main_idx].numpy(), v[0][:, topo.main_idx].numpy(), q[0].numpy()
+
+
+def noisy_free_run(g: "net.NetworkGrid", topo: Topology, p: torch.Tensor, md: torch.Tensor, supply: bool,
+                   sigma_kmh: float, seed: int) -> Tuple[np.ndarray, np.ndarray]:
+    """(rho, v) [K+1, interior mainline] of one free-running day with process noise
+    (the PyTorch simulator, one window over the whole horizon)."""
+    wb = WindowBatch([net.grid_window(g, 0, g.K)], topo)
+    wb.noise = speed_noise_draws(topo, wb, g.d_s, sigma_kmh, seed)
+    with torch.no_grad():
+        rho, v = simulate(topo, wb, p, md, g.d_s, supply)
+    return rho[0][:, topo.main_idx].numpy(), v[0][:, topo.main_idx].numpy()
 
 
 def growth_rate(g: "net.NetworkGrid", shared: dict, steps: int = 120) -> float:
@@ -843,8 +1203,21 @@ def calibrate_road(days: List[str], road_id: str, args) -> Tuple[List[dict], dic
         print(f"{day} {grids[-1].describe()}", flush=True)
     g0 = grids[0]
     topo = Topology(g0)
+    topo.origin_queue = bool(args.origin_queue and args.supply)
     pm = ParamMap(g0, topo)
     pm.supply = args.supply
+    cap_floor = (capacity_floor_targets(grids, list(g0.interior), args.capacity_floor_frac, args.capacity_floor_percentile)
+                 if args.capacity_floor_weight > 0 else None)
+    if cap_floor is not None:
+        print(f"road {road_id}: capacity floors {args.capacity_floor_frac:g} x {args.capacity_floor_percentile:g}th "
+              f"percentile flow per lane: median {float(cap_floor.median()):.0f} [{float(cap_floor.min()):.0f}-"
+              f"{float(cap_floor.max()):.0f}] veh/h/lane", flush=True)
+    supply_cons = None
+    if args.supply_consistency_weight > 0 and args.supply:
+        pos_, rho_, q_, segs_ = supply_consistency_data(grids, topo, args.supply_consistency_entrance,
+                                                        max(1, int(round(30.0 / g0.d_s))))
+        supply_cons = (pos_, rho_, q_, args.supply_consistency_tol)
+        print(f"road {road_id}: supply consistency on segments {segs_} ({rho_.shape[1]} data points each)", flush=True)
     warm = net.pick_warm_start(args.warm_start_from, road_id)
     rng = np.random.default_rng(args.seed)
     best = None
@@ -862,14 +1235,17 @@ def calibrate_road(days: List[str], road_id: str, args) -> Tuple[List[dict], dic
 
         best_written = {"key": None, "loss": float("inf")}
 
-        def doc_for(raw_, md_raw_, info):
+        def doc_for(raw_, md_raw_, info, noise_kmh=None):
             with torch.no_grad():
                 p_, md_ = pm.bounded(raw_, md_raw_)
             shared_ = pm.to_dicts(topo, p_, md_)
-            return {"road_id": road_id, "days": days, "checkpoint": info,
-                    "grid": ck_grid, "merge_delta": shared_["merge_delta"],
-                    "params_paper_units": {str(x): shared_["params"][f"m{x}"] for x in g0.interior},
-                    "ramp_params_paper_units": {r: shared_["params"][r] for r in g0.ramp_q}}
+            doc = {"road_id": road_id, "days": days, "checkpoint": info,
+                   "grid": ck_grid, "merge_delta": shared_["merge_delta"],
+                   "params_paper_units": {str(x): shared_["params"][f"m{x}"] for x in g0.interior},
+                   "ramp_params_paper_units": {r: shared_["params"][r] for r in g0.ramp_q}}
+            if noise_kmh:
+                doc["speed_noise_kmh"] = float(noise_kmh)
+            return doc
 
         def write(path, doc):
             # write-then-rename, so a demo never reads a half-written file
@@ -879,7 +1255,8 @@ def calibrate_road(days: List[str], road_id: str, args) -> Tuple[List[dict], dic
                 json.dump(doc, h, indent=1)
             os.replace(tmp, path)
 
-        def ckpt(stage_index, minutes, iteration, loss, best_loss, raw_, md_raw_, best_raw=None, best_md=None):
+        def ckpt(stage_index, minutes, iteration, loss, best_loss, raw_, md_raw_, best_raw=None, best_md=None,
+                 noise_kmh=None, best_noise_kmh=None):
             # best.json: the stage's best parameters so far (losses of different window
             # lengths are not comparable, so it restarts with each stage), rewritten only
             # when the best improves -- not thinned by --checkpoint-every.
@@ -888,7 +1265,7 @@ def calibrate_road(days: List[str], road_id: str, args) -> Tuple[List[dict], dic
                 write(os.path.join(ck_root, "best.json"), doc_for(best_raw, best_md, {
                     "start": start_index + 1, "stage": stage_index + 1, "window_minutes": minutes,
                     "best_loss_in_stage": best_loss, "as_of_iteration": iteration,
-                    "written": time.strftime("%Y-%m-%d %H:%M:%S")}))
+                    "written": time.strftime("%Y-%m-%d %H:%M:%S")}, best_noise_kmh))
                 best_written.update(key=stage_key, loss=best_loss)
             if iteration % args.checkpoint_every:
                 return
@@ -898,7 +1275,7 @@ def calibrate_road(days: List[str], road_id: str, args) -> Tuple[List[dict], dic
             doc = doc_for(raw_, md_raw_, {
                 "start": start_index + 1, "stage": stage_index + 1, "window_minutes": minutes,
                 "iteration": iteration, "loss_at_iteration": loss, "best_loss_in_stage": best_loss,
-                "written": time.strftime("%Y-%m-%d %H:%M:%S")})
+                "written": time.strftime("%Y-%m-%d %H:%M:%S")}, noise_kmh)
             write(os.path.join(folder, f"checkpoint_road{road_id}.json"), doc)
             write(os.path.join(ck_root, "latest.json"), doc)
 
@@ -919,15 +1296,32 @@ def calibrate_road(days: List[str], road_id: str, args) -> Tuple[List[dict], dic
             print(f"road {road_id} start {k + 1}: capacity warm start raised {n_adj} of {len(topo.cells)} cells to "
                   f">= {args.warm_capacity_margin:g} x their peak observed flow", flush=True)
         label = f"road {road_id} start {k + 1}/{args.starts}" + (" (warm)" if k == 0 and warm else "")
-        raw, md_raw, loss, history = fit(topo, pm, grids, args.window_minutes, args.iters, raw0, md0, label,
+        # Learned noise continues from the warm-start result's sigma when it has one
+        # (e.g. the main run after the warm-up), else starts at --speed-noise.
+        sigma0 = args.speed_noise
+        if args.learn_noise and k == 0 and warm is not None:
+            sigma0 = float(json.load(open(warm)).get("speed_noise_kmh") or sigma0)
+        # raw, md_raw, loss, history = fit(topo, pm, grids, args.window_minutes, args.iters, raw0, md0, label,
+        raw, md_raw, loss, history, sigma = fit(topo, pm, grids, args.window_minutes, args.iters, raw0, md0, label,
                                          optimizer=args.optimizer, lr=args.lr, clip_grad=args.clip_grad,
                                          wave_weight=args.wave_weight, wave_min_window=args.wave_min_window,
                                          wave_speed_weight=args.wave_speed_weight,
                                          speed_dist_weight=args.speed_dist_weight, smooth_weight=args.smooth_weight,
-                                         speed_noise_kmh=args.speed_noise, noise_seed=args.noise_seed,
+                                         speed_noise_kmh=sigma0, noise_seed=args.noise_seed,
+                                         learn_noise=args.learn_noise,
+                                         noise_bptt_steps=(int(round(args.noise_bptt_minutes * 60.0 / g0.d_s))
+                                                           if args.noise_bptt_minutes > 0 else None),
+                                         noise_lr=args.noise_lr, backend=args.backend,
+                                         spike_factor=args.spike_factor, patience=args.patience,
+                                         lr_min_frac=args.lr_min_frac if args.lr_min_frac > 0 else None,
+                                         cap_floor=cap_floor, cap_floor_weight=args.capacity_floor_weight,
+                                         bptt_steps=(int(round(args.bptt_minutes * 60.0 / g0.d_s))
+                                                     if args.bptt_minutes > 0 else None),
+                                         queue_weight=args.queue_weight,
+                                         supply_cons=supply_cons, supply_cons_weight=args.supply_consistency_weight,
                                          checkpoint=make_checkpoint(k))
         if best is None or loss < best["loss"]:
-            best = {"loss": loss, "raw": raw, "md": md_raw, "history": history, "start": k}
+            best = {"loss": loss, "raw": raw, "md": md_raw, "history": history, "start": k, "sigma": sigma}
     p, md = pm.bounded(best["raw"], best["md"])
     shared = pm.to_dicts(topo, p, md)
     pinned = {}
@@ -937,7 +1331,9 @@ def calibrate_road(days: List[str], road_id: str, args) -> Tuple[List[dict], dic
         if hits:
             pinned[c] = hits
     print(f"{'+'.join(days)} road {road_id}: best start {best['start'] + 1}, loss {best['loss']:.4g}, merge delta "
-          f"{shared['merge_delta']:.3f}, {sum(map(len, pinned.values()))} of {6 * len(topo.cells)} parameters on a bound",
+          f"{shared['merge_delta']:.3f}, {sum(map(len, pinned.values()))} of {6 * len(topo.cells)} parameters on a bound"
+          + (f", speed noise sigma {best['sigma']:.2f} km/h" + (" (learned)" if args.learn_noise else " (fixed)")
+             if best["sigma"] > 0 else ""),
           flush=True)
 
     X = topo.main_x
@@ -948,8 +1344,14 @@ def calibrate_road(days: List[str], road_id: str, args) -> Tuple[List[dict], dic
         # windowed fit (last stage), simulated with simulation.py
         w_rho = np.full((g.K + 1, len(X)), np.nan)
         w_v = np.full((g.K + 1, len(X)), np.nan)
+        # The IPOPT script's forward_simulate (simulation.py's dynamics) has no origin
+        # queues; with --origin-queue the report runs this script's simulator instead.
         for dd, s, w in wins:
             if dd != d:
+                continue
+            if topo.origin_queue:
+                fr_, fv_, _ = torch_run(w, topo, p, md, pm.supply)
+                w_rho[s + 1:s + W + 1], w_v[s + 1:s + W + 1] = fr_[1:], fv_[1:]
                 continue
             fr, fv = net.forward_simulate(w, shared)
             w_rho[s + 1:s + W + 1] = np.stack([fr[f"m{x}"][1:] for x in X], axis=1)
@@ -958,9 +1360,21 @@ def calibrate_road(days: List[str], road_id: str, args) -> Tuple[List[dict], dic
         windowed = {"rho": net.mape(w_rho[sl], g.rho[sl][:, X]), "q": net.mape((w_rho * w_v)[sl], g.q[sl][:, X]),
                     "v": net.mape(w_v[sl], g.v[sl][:, X])}
         windowed["mean"] = float(np.mean(list(windowed.values())))
-        f_rho, f_v = net.forward_simulate(g, shared)
-        frho = np.stack([f_rho[f"m{x}"] for x in X], axis=1)
-        fv = np.stack([f_v[f"m{x}"] for x in X], axis=1)
+        queues = None
+        if topo.origin_queue:
+            frho, fv, fq = torch_run(net.grid_window(g, 0, g.K), topo, p, md, pm.supply)
+            per_h_q = int(round(3600.0 / g.d_s))
+            names = ["upstream"] + list(topo.onramps)
+            queues = {n: {"max_vehicles": float(fq[:, j].max()),
+                          "mean_per_hour_vehicles": [float(fq[h:h + per_h_q, j].mean()) for h in range(0, g.K, per_h_q)]}
+                      for j, n in enumerate(names)}
+            print(f"{day} road {road_id}: origin queues (vehicles waiting), max / mean per hour: "
+                  + "; ".join(f"{n} {q_['max_vehicles']:.0f} / " + " ".join(f"{m:.0f}" for m in q_["mean_per_hour_vehicles"])
+                              for n, q_ in queues.items()), flush=True)
+        else:
+            f_rho, f_v = net.forward_simulate(g, shared)
+            frho = np.stack([f_rho[f"m{x}"] for x in X], axis=1)
+            fv = np.stack([f_v[f"m{x}"] for x in X], axis=1)
         free = {"rho": net.mape(frho[sl], g.rho[sl][:, X]), "q": net.mape((frho * fv)[sl], g.q[sl][:, X]),
                 "v": net.mape(fv[sl], g.v[sl][:, X])}
         free["mean"] = float(np.mean(list(free.values())))
@@ -988,6 +1402,20 @@ def calibrate_road(days: List[str], road_id: str, args) -> Tuple[List[dict], dic
               + " ".join(f"{h['rho_mae_veh_per_km']:.1f}" for h in hourly)
               + " | |d v| (km/h) " + " ".join(f"{h['v_mae_kmh']:.1f}" for h in hourly)
               + " | max simulated rho " + " ".join(f"{h['max_sim_rho_veh_per_km']:.0f}" for h in hourly), flush=True)
+        noisy = None
+        if best["sigma"] > 0:
+            # The lines above are noise-free; with noise the model is what it was fitted as.
+            nrho, nv = noisy_free_run(g, topo, p, md, pm.supply, best["sigma"], args.noise_seed + 7)
+            nw = wave_stats_np(nv, g.d_s)
+            nw["wave_speed_kmh"] = wave_speed_np(nv, g.d_s, g.L_m)
+            n_hourly = [{"rho_mae_veh_per_km": float(np.mean(np.abs(nrho[h0:h0 + per_hour] - g.rho[h0:h0 + per_hour][:, X]))),
+                         "v_mae_kmh": float(np.mean(np.abs(nv[h0:h0 + per_hour] - g.v[h0:h0 + per_hour][:, X])))}
+                        for h0 in range(1, g.K + 1, per_hour)]
+            noisy = {"speed_noise_kmh": best["sigma"], "waves": nw, "per_hour": n_hourly}
+            print(f"{day} road {road_id}: WITH NOISE (sigma {best['sigma']:.2f} km/h): amplitude {nw['amplitude_kmh']:.1f} "
+                  f"km/h, period {nw['period_min']:.1f} min, wave speed {nw['wave_speed_kmh']:.1f} km/h | per hour |d rho| "
+                  + " ".join(f"{h['rho_mae_veh_per_km']:.1f}" for h in n_hourly)
+                  + " | |d v| " + " ".join(f"{h['v_mae_kmh']:.1f}" for h in n_hourly), flush=True)
         states = {"win_rho": w_rho, "win_v": w_v, "fwd_rho": frho, "fwd_v": fv, "obs_rho": g.rho, "obs_v": g.v,
                   "obs_q": g.q, "lam_main": g.lam_main}
         results.append({
@@ -1012,6 +1440,12 @@ def calibrate_road(days: List[str], road_id: str, args) -> Tuple[List[dict], dic
             "mape_percent_free_running": free,
             "free_running_per_hour": hourly,
             "wave_structure_free_running": waves,
+            "free_running_with_noise": noisy,
+            "origin_queue": bool(topo.origin_queue), "origin_queues_free_running": queues,
+            "capacity_floor_veh_per_h_lane": ({str(x): float(c) for x, c in zip(X, cap_floor.tolist())}
+                                              if cap_floor is not None else None),
+            "speed_noise_kmh": best["sigma"],
+            "speed_noise_learned": bool(args.learn_noise),
             "perturbation_growth_per_step": growth,
             "merge_delta": shared["merge_delta"],
             "params_paper_units": {str(x): shared["params"][f"m{x}"] for x in X},
@@ -1090,6 +1524,49 @@ def main() -> None:
                         "(km/h std accumulated over one minute by a 100 m cell); drawn once per stage "
                         "(common random numbers); 0 = deterministic")
     p.add_argument("--noise-seed", type=int, default=0, help="seed of the --speed-noise draws")
+    p.add_argument("--learn-noise", action="store_true",
+                   help="fit the noise sigma (one per road; --speed-noise is its initial value, or the warm-start "
+                        "result's): stages with wave terms run a noise-free simulation for eq. (5) and a noisy one "
+                        "for the wave terms, so sigma is fitted to the wave statistics only")
+    p.add_argument("--noise-bptt-minutes", type=float, default=5.0,
+                   help="--learn-noise: truncate the noisy simulation's backpropagation to this many minutes of "
+                        "simulated time (full backprop through noisy stop-and-go explodes); 0 = untruncated")
+    p.add_argument("--bptt-minutes", type=float, default=0.0,
+                   help="truncate the main (eq. 5) simulation's backpropagation to this many minutes of simulated "
+                        "time; windows still simulate and score their full length; 0 = untruncated")
+    p.add_argument("--noise-lr", type=float, default=None,
+                   help="--learn-noise: Adam learning rate of sigma (default --lr)")
+    p.add_argument("--origin-queue", action="store_true",
+                   help="with --supply: METANET origin queues at the upstream end and the on-ramps -- demand the "
+                        "first cell cannot accept waits and enters later instead of being discarded")
+    p.add_argument("--capacity-floor-weight", type=float, default=0.0,
+                   help="weight of the capacity-floor penalty: per-lane capacity rho* v* exp(-1/alpha) of each "
+                        "mainline segment kept above --capacity-floor-frac x its --capacity-floor-percentile flow "
+                        "per lane in the data; 0 = off")
+    p.add_argument("--queue-weight", type=float, default=0.0,
+                   help="with --origin-queue: weight of the entry penalty, mean (max(0, demand - receiving supply) / "
+                        "500 veh/h)^2 over windows, time and origins (the measured demand did enter the real road, so "
+                        "the entrances must be able to take it); 0 = off")
+    p.add_argument("--supply-consistency-weight", type=float, default=0.0,
+                   help="with --supply: weight of the supply-consistency penalty -- observed (density, flow) points "
+                        "of the entrance and on-ramp-merge segments must fit under the model's supply line, "
+                        "mean (max(0, q - (1 + tol) S(rho)) / 200 veh/h/lane)^2; parameters only; 0 = off")
+    p.add_argument("--supply-consistency-entrance", type=int, default=8,
+                   help="number of first interior segments it applies to (plus every on-ramp merge segment)")
+    p.add_argument("--supply-consistency-tol", type=float, default=0.1,
+                   help="relative tolerance: exceedances up to this fraction of the supply are ignored")
+    p.add_argument("--capacity-floor-frac", type=float, default=0.95)
+    p.add_argument("--capacity-floor-percentile", type=float, default=95.0)
+    p.add_argument("--backend", choices=["jax", "torch"], default="jax",
+                   help="loss/gradient evaluation: jax (metanet_forward_jax, jit-compiled, ~10-20x faster on ONE "
+                        "core -- run roads as separate processes) or torch (the original autograd version)")
+    p.add_argument("--spike-factor", type=float, default=100.0,
+                   help="Adam: skip a step whose pre-clip gradient norm exceeds this multiple of the median of the "
+                        "previous 50; 0 = off")
+    p.add_argument("--patience", type=int, default=300,
+                   help="Adam: end a stage when its best loss has not improved for this many steps; 0 = off")
+    p.add_argument("--lr-min-frac", type=float, default=0.1,
+                   help="Adam: cosine-decay the learning rate over each stage to this fraction of --lr; 0 = constant")
     p.add_argument("--wave-min-window", type=float, default=30.0,
                    help="apply the wave term only in stages with windows at least this many minutes")
     p.add_argument("--warm-capacity-margin", type=float, default=1.1,
@@ -1122,7 +1599,17 @@ def main() -> None:
            + (f"_speed{args.wave_speed_weight:g}" if args.wave_speed_weight > 0 else "")
            + (f"_dist{args.speed_dist_weight:g}" if args.speed_dist_weight > 0 else "")
            + (f"_smooth{args.smooth_weight:g}" if args.smooth_weight > 0 else "")
-           + (f"_noise{args.speed_noise:g}" if args.speed_noise > 0 else ""))
+           # + (f"_noise{args.speed_noise:g}" if args.speed_noise > 0 else ""))
+           + ("_noiselearn" if args.learn_noise else (f"_noise{args.speed_noise:g}" if args.speed_noise > 0 else ""))
+           + ("_queue" if args.origin_queue else "")
+           + (f"_capfloor{args.capacity_floor_weight:g}" if args.capacity_floor_weight > 0 else "")
+           + (f"_qpen{args.queue_weight:g}" if args.queue_weight > 0 and args.origin_queue else "")
+           + (f"_scons{args.supply_consistency_weight:g}" if args.supply_consistency_weight > 0 else ""))
+    if args.learn_noise and args.speed_noise <= 0:
+        raise SystemExit("--learn-noise needs --speed-noise > 0 as the initial sigma")
+    if args.learn_noise and not (args.wave_weight > 0 or args.wave_speed_weight > 0 or args.speed_dist_weight > 0):
+        raise SystemExit("--learn-noise needs a wave term (--wave-weight / --wave-speed-weight / --speed-dist-weight): "
+                         "sigma is fitted through them only")
     candidate_roads = {}
     for road_id in args.roads:
         results, info = calibrate_road(list(args.days), road_id, args)
@@ -1134,6 +1621,8 @@ def main() -> None:
             np.savez_compressed(out[:-len(".json")] + "_states.npz", **states)
             print(f"wrote {out}", flush=True)
         candidate_roads[road_id] = net.candidate_entry(info)
+        if results and results[0].get("speed_noise_kmh"):
+            candidate_roads[road_id]["speed_noise_kmh"] = results[0]["speed_noise_kmh"]
     candidate = {
         "source": {"script": os.path.basename(__file__), "model": "network METANET (forward fit)", "days": args.days,
                    "window": {"offset_s": args.offset, "hours": args.hours},

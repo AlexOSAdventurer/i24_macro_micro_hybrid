@@ -34,7 +34,7 @@ import random
 
 import pandas
 
-from simulation import FundamentalDiagram, GroundTruthStore
+from simulation import FundamentalDiagram, GroundTruthStore, METANETModel
 from i24_micro_bridge import Vehicle
 
 class I24MicroCouplerBase:
@@ -247,7 +247,13 @@ class I24MicroCouplerBase:
         self.transition_region_size = 1.0 / fd.rho_c
         self.min_spawn_length = max([self.vehicle_blueprints_bounds[bp]["xmax"] - self.vehicle_blueprints_bounds[bp]["xmin"] for bp in self.vehicle_blueprints_bounds])
         self.average_spawn_length = sum([self.vehicle_blueprints_bounds[bp]["xmax"] - self.vehicle_blueprints_bounds[bp]["xmin"] for bp in self.vehicle_blueprints_bounds]) / len(self.vehicle_blueprints_bounds)
-        self.min_spawn_distance = (1.0 / fd.rho_j) - self.average_spawn_length
+        # Coupling mode (coupling_modes.py, 2026-12-14): a subclass sets self.coupling
+        # before calling this constructor, which seeds below (load_visible). None = as
+        # always: everything from the triangular FD ``fd``.
+        self.coupling = getattr(self, "coupling", None)
+        # self.min_spawn_distance = (1.0 / fd.rho_j) - self.average_spawn_length
+        self.min_spawn_distance = ((1.0 / fd.rho_j) - self.average_spawn_length) if self.coupling is None \
+            else float(self.coupling.spawn_gap(self))
         self.spawn_threshold = self.min_spawn_length + self.min_spawn_distance
         self.visible_window = visible_window
         self.ghost_window = ghost_window
@@ -709,17 +715,51 @@ class I24MicroCouplerBase:
             return None  # Masks are not connected to one another.
         return cell
 
+    def _macro_cell_speed(self, cell):
+        """A macro cell's speed: under METANET its own speed state (what the macro
+        model carries); otherwise, as always, from its density through the FD."""
+        if isinstance(self.bridge.sim.macro_model, METANETModel) and cell.velocity is not None:
+            return float(cell.velocity)
+        return cell.fd.velocity_from_density(cell.mass / (cell.end_s - cell.start_s))
+
+    def transition_region(self, lane_id, side="ahead"):
+        """Length of a lane's transition region at one face of the bubble ("ahead" =
+        front, "behind" = rear). Under METANET: the spacing at critical density of the
+        macro cell on that side, 1 / rho* (rho* per lane, so a lane's own spacing),
+        since that is where METANET's capacity sits; otherwise -- and with no macro
+        neighbour -- as always the triangular FD's 1 / rho_c (transition_region_size).
+        With a coupling mode (self.coupling), the mode decides: LWR 1 / rho_c, METANET the
+        local spacing of the macro cell on that side (coupling_modes.py)."""
+        if self.coupling is not None:
+            return float(self.coupling.transition_region(self, lane_id, side))
+        if self.bridge is not None and isinstance(self.bridge.sim.macro_model, METANETModel):
+            cell = self._neighbor_cell(lane_id, side)
+            if cell is not None:
+                rho_crit = float(self.bridge.sim.macro_model.params_for(cell).rho_crit)
+                if rho_crit > 0.0:
+                    return 1.0 / rho_crit
+        return self.transition_region_size
+
+    def spawn_gap_for(self, vehicle_class=None) -> float:
+        """Clear road behind a vehicle of ``vehicle_class`` placed by spawning: the coupling
+        mode's (METANET: that class's s0), else min_spawn_distance as always."""
+        if self.coupling is not None:
+            return float(self.coupling.spawn_gap(self, vehicle_class))
+        return self.min_spawn_distance
+
     def get_ahead_lane_velocity_macro(self, lane_id, default_speed, min_cell_size=25.0):
         cell = self._neighbor_cell(lane_id, "ahead")
         if cell is None:
             return default_speed
-        return cell.fd.velocity_from_density(cell.mass / (cell.end_s - cell.start_s))
+        # return cell.fd.velocity_from_density(cell.mass / (cell.end_s - cell.start_s))
+        return self._macro_cell_speed(cell)
 
     def get_behind_lane_velocity_macro(self, lane_id, default_speed):
         cell = self._neighbor_cell(lane_id, "behind")
         if cell is None:
             return default_speed
-        return cell.fd.velocity_from_density(cell.mass / (cell.end_s - cell.start_s))
+        # return cell.fd.velocity_from_density(cell.mass / (cell.end_s - cell.start_s))
+        return self._macro_cell_speed(cell)
 
     def get_ahead_lane_density(self, lane_id, default_density):
         cell = self._neighbor_cell(lane_id, "ahead")
@@ -759,7 +799,9 @@ class I24MicroCouplerBase:
             else self.get_ahead_lane_density(lane, 0.001)
         )
         estimated_meters_per_vehicle = (s_max - s_min) / vehicle_count
-        spawn_lengths = max(min(estimated_meters_per_vehicle, self.transition_region_size - 1e-5), self.min_spawn_length + self.min_spawn_distance)
+        # spawn_lengths = max(min(estimated_meters_per_vehicle, self.transition_region_size - 1e-5), self.min_spawn_length + self.min_spawn_distance)
+        region = self.transition_region(lane, "behind" if behind_or_in_front == "behind" else "ahead")
+        spawn_lengths = max(min(estimated_meters_per_vehicle, region - 1e-5), self.min_spawn_length + self.min_spawn_distance)
         vehicle_count = min(math.floor((s_max - s_min) / spawn_lengths), vehicle_count)
         if behind_or_in_front == "behind":
             s_min = s_max - (spawn_lengths * vehicle_count)
@@ -829,7 +871,8 @@ class I24MicroCouplerBase:
             else:
                 s_availability = rear_vehicle["s"] - visible_window[2]
 
-            s_availability = min(s_availability, self.transition_region_size)
+            # s_availability = min(s_availability, self.transition_region_size)
+            s_availability = min(s_availability, self.transition_region(lane, "behind"))
             if s_availability > self.spawn_threshold:
                 self.visible_state = self._spawn_vehicles_in_rear(self.visible_state, lane, s_availability)
 
@@ -840,7 +883,8 @@ class I24MicroCouplerBase:
             else:
                 s_availability = visible_window[3] - front_vehicle["s"] - front_vehicle["length"]
 
-            s_availability = min(s_availability, self.transition_region_size)
+            # s_availability = min(s_availability, self.transition_region_size)
+            s_availability = min(s_availability, self.transition_region(lane, "ahead"))
             if s_availability > self.spawn_threshold:
                 self.visible_state = self._spawn_vehicles_in_front(self.visible_state, lane, s_availability)
 

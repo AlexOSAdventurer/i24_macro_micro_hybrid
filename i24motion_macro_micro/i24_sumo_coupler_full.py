@@ -10,7 +10,11 @@ adds that mapping layer and otherwise reuses the existing coupler and engine:
   fluid network's sidecar (``network_meta.json``, ``roads[road]["sumo_edges"]``).
   Within an edge, s is scaled to each lane's own length, since s runs along the
   median border and outer lanes on a curve are slightly longer or shorter.
-  A position inside a junction maps to the start of the next edge.
+  A position inside a junction maps to the start of the next edge -- except where a
+  vehicle is INSERTED in a junction gap: it goes onto the junction-internal lane chain
+  (``_junction_position``), s scaled along the chain's length, and read back the same
+  way (``_internal_s``). Before, every insertion in a gap was stacked at 0.1 m on the
+  next edge (spawn collisions; road 2 has a 47 m gap at s 5441.6-5488.7).
 * Lane index <-> lane id per EDGE: ``sumo_index = n_lanes(edge) + lane_id``, so
   lane -1 is always the leftmost lane and an auxiliary lane appears as -5.
 * One route per mainline edge, running from that edge to the downstream cut, so
@@ -55,6 +59,7 @@ import numpy as np
 
 from i24_motion_sumo_coupled import I24MotionSumoSimulationCoupled
 from i24_sumo_coupler import I24SumoCoupler
+from simulation import METANETModel
 
 
 class I24MotionSumoSimulationCoupledFull(I24MotionSumoSimulationCoupled):
@@ -89,6 +94,11 @@ class I24MotionSumoSimulationCoupledFull(I24MotionSumoSimulationCoupled):
         self.staged_merged = 0           # ... that reached the mainline
         self.staged_failures: Dict[str, int] = {}
         self._exit_route_ids: Dict[Tuple[str, str], str] = {}
+        # junction gaps: (from lane, to edge) -> [(internal lane, length)], and per
+        # internal lane (gap's upstream edge, metres of the chain before it, chain length)
+        self._junction_chains: Dict[Tuple[str, str], List[Tuple[str, float]]] = {}
+        self._junction_lane_info: Dict[str, Tuple[str, float, float]] = {}
+        self._junction_spawn_edge: Dict[str, str] = {}   # sumo id -> edge before the gap it was inserted in
         self._ramp_info: Optional[Dict[str, dict]] = None
 
     def _staged_fail(self, reason: str) -> None:
@@ -117,6 +127,60 @@ class I24MotionSumoSimulationCoupledFull(I24MotionSumoSimulationCoupled):
         frac = (s - s0) / max(s1 - s0, 1e-9)
         pos = min(max(frac, 0.0), 1.0) * length
         return edge, index, min(max(pos, 0.1), length - 0.1)
+
+    def _junction_chain(self, from_lane: str, to_edge: str, to_index: int) -> List[Tuple[str, float]]:
+        """Internal lanes from ``from_lane`` to ``to_edge`` (the link to lane ``to_index``,
+        else to the nearest lane of that edge), in driving order with their lengths;
+        [] when the two are not linked."""
+        key = (from_lane, f"{to_edge}_{int(to_index)}")
+        if key not in self._junction_chains:
+            chain: List[Tuple[str, float]] = []
+            try:
+                links = [l for l in self.conn.lane.getLinks(from_lane, extended=True)
+                         if l[0].rsplit("_", 1)[0] == to_edge and l[4]]
+            except Exception:
+                links = []
+            if links:
+                link = min(links, key=lambda l: abs(int(l[0].rsplit("_", 1)[1]) - int(to_index)))
+                cur, seen = link[4], set()
+                while cur and cur.startswith(":") and cur not in seen:
+                    seen.add(cur)
+                    chain.append((cur, self._lane_len(cur)))
+                    nxt = [l[4] for l in self.conn.lane.getLinks(cur, extended=True) if l[4]]
+                    cur = nxt[0] if nxt else None
+            total = sum(length for _, length in chain)
+            before = 0.0
+            for lane, length in chain:
+                self._junction_lane_info.setdefault(lane, (from_lane.rsplit("_", 1)[0], before, total))
+                before += length
+            self._junction_chains[key] = chain
+        return self._junction_chains[key]
+
+    def _junction_position(self, road_id, s: float, lane_id: int) -> Optional[Tuple[str, int, float, str, int]]:
+        """Front-bumper ``s`` inside a junction gap of ``road_id`` (between one edge's end
+        and the next one's start) -> (internal edge, its lane index, position, the edge
+        before the gap, that edge's lane index): ``s`` scaled along the internal lane
+        chain from the edge before to the edge after. None outside gaps (or no chain)."""
+        edges = self.road_edges[str(road_id)]
+        for k in range(len(edges) - 1):
+            e0, e1 = edges[k], edges[k + 1]
+            s_end, s_next = e0[2], e1[1]
+            if not (s_end <= s < s_next):
+                continue
+            a_index = min(max(e0[3] + int(lane_id), 0), e0[3] - 1)
+            b_index = min(max(e1[3] + int(lane_id), 0), e1[3] - 1)
+            chain = self._junction_chain(f"{e0[0]}_{a_index}", e1[0], b_index)
+            total = sum(length for _, length in chain)
+            if not chain or total <= 0.0:
+                return None
+            dist = (s - s_end) / max(s_next - s_end, 1e-9) * total
+            for lane, length in chain:
+                if dist <= length or lane == chain[-1][0]:
+                    edge, index = lane.rsplit("_", 1)
+                    return edge, int(index), min(max(dist, 0.1), max(length - 0.1, 0.1)), e0[0], a_index
+                dist -= length
+            return None
+        return None
 
     def edge_pos_to_s(self, edge: str, index: int, pos: float) -> Optional[Tuple[str, float, int]]:
         """(SUMO edge, lane index, lane position) -> (road, s, lane id), or None off the network's roads."""
@@ -153,6 +217,9 @@ class I24MotionSumoSimulationCoupledFull(I24MotionSumoSimulationCoupled):
         canonical one) leaves the run exactly as it was.
         """
         super().connect_to_host()
+        # vType maxSpeeds / additional-file vTypes / desired tops of the new connection
+        for key in ("_type_max_speed_cache", "_additional_vtypes_cache", "_type_desired_top_cache"):
+            self.__dict__.pop(key, None)
         v_f = float(self.coupler.fd.v_f)
         type_max = float(self.conn.vehicletype.getMaxSpeed(self.vehicle_type))
         # speedFactor is drawn up to 1.2 (normc(1.0, 0.1, 0.8, 1.2)); the type's
@@ -160,19 +227,64 @@ class I24MotionSumoSimulationCoupledFull(I24MotionSumoSimulationCoupled):
         if 1.2 * v_f > type_max:
             self.conn.vehicletype.setMaxSpeed(self.vehicle_type, 1.2 * v_f)
             print(f"SUMO: vType {self.vehicle_type} maxSpeed {type_max:.2f} -> {1.2 * v_f:.2f} m/s (1.2 x FD v_f)")
+        # The vType maxSpeed above is only a ceiling (departures above it are refused); the
+        # lane limits are the drivers' desired speed, so a coupling mode decides those:
+        # LWR raises them to v_f as always, METANET leaves the network's (lane_speed_cap None).
+        cpl = getattr(self.coupler, "coupling", None)
+        lane_cap = v_f if cpl is None else cpl.lane_speed_cap(self.coupler)
         raised = 0
         for rid, edges in self.road_edges.items():
+            if lane_cap is None:
+                break
             if self.mapping.get(rid, {}).get("kind") != "mainline":
                 continue  # ramps keep their own limits; merges insert with departSpeed="max"
             for edge, _s0, _s1, n in edges:
                 for index in range(n):
                     lane = f"{edge}_{index}"
-                    if float(self.conn.lane.getMaxSpeed(lane)) < v_f:
-                        self.conn.lane.setMaxSpeed(lane, v_f)
+                    # if float(self.conn.lane.getMaxSpeed(lane)) < v_f:
+                    #     self.conn.lane.setMaxSpeed(lane, v_f)
+                    if float(self.conn.lane.getMaxSpeed(lane)) < lane_cap:
+                        self.conn.lane.setMaxSpeed(lane, lane_cap)
                         raised += 1
         if raised:
             self._lane_max_speed.clear()
-            print(f"SUMO: raised {raised} mainline lanes' speed limit to FD v_f {v_f:.2f} m/s")
+            print(f"SUMO: raised {raised} mainline lanes' speed limit to FD v_f {lane_cap:.2f} m/s")
+        self._setup_class_vtypes()
+
+    # ---------------- vehicle classes ---------------- #
+    CLASS_VTYPE_SETTERS = {"accel": "setAccel", "decel": "setDecel", "emergencyDecel": "setEmergencyDecel",
+                           "tau": "setTau", "minGap": "setMinGap", "maxSpeed": "setMaxSpeed",
+                           "speedFactor": "setSpeedFactor", "length": "setLength", "width": "setWidth"}
+
+    def _setup_class_vtypes(self) -> None:
+        """With vehicle classes: one SUMO vType per I-24 class, "cls0".."cls5". A type an
+        additional file already defines is kept as it is; a missing one is copied from the
+        run's vehicle type and given the coupler's class_vtypes values over TraCI (other
+        IDM/LC2013 attributes such as delta or lcKeepRight need the additional file)."""
+        if getattr(self.coupler, "class_sampler", None) is None:
+            return
+        from vehicle_classes import CLASSES
+        existing = set(self.conn.vehicletype.getIDList())
+        params = self.coupler.class_vtypes or {}
+        for c in CLASSES:
+            tid = f"cls{c}"
+            if tid in existing:
+                continue
+            self.conn.vehicletype.copy(self.vehicle_type, tid)
+            for k, v in (params.get(c) or params.get(str(c)) or {}).items():
+                setter = self.CLASS_VTYPE_SETTERS.get(k)
+                if setter is not None:
+                    getattr(self.conn.vehicletype, setter)(tid, float(v))
+                else:
+                    self.conn.vehicletype.setParameter(tid, k, str(v))
+
+    def _type_for(self, cosim_data) -> str:
+        """SUMO vType of a vehicle: "cls<k>" for an I-24 class k with vehicle classes on,
+        else the run's single type."""
+        cls = cosim_data.get("class")
+        if getattr(self.coupler, "class_sampler", None) is not None and isinstance(cls, (int, np.integer)):
+            return f"cls{int(cls)}"
+        return self.vehicle_type
 
     # ---------------- routes ---------------- #
     def _register_routes(self):
@@ -255,6 +367,83 @@ class I24MotionSumoSimulationCoupledFull(I24MotionSumoSimulationCoupled):
         return None
 
     # ---------------- spawning ---------------- #
+    def _type_max_speed(self, type_id: str) -> float:
+        """A vType's maxSpeed (m/s), read once per SUMO connection (connect_to_host clears it)."""
+        cache = self.__dict__.setdefault("_type_max_speed_cache", {})
+        if type_id not in cache:
+            cache[type_id] = float(self.conn.vehicletype.getMaxSpeed(type_id))
+        return cache[type_id]
+
+    def _additional_vtypes(self) -> Dict[str, Dict[str, str]]:
+        """vType attributes ({id: {attr: value}}) from the run's additional file(s), parsed once
+        per SUMO connection. TraCI has no getter for desiredMaxSpeed or the speedFactor clip."""
+        cache = self.__dict__.get("_additional_vtypes_cache")
+        if cache is None:
+            import xml.etree.ElementTree as ET
+            cache = {}
+            for path in str(self.additional_file or "").split(","):
+                if not path.strip():
+                    continue
+                try:
+                    for vt in ET.parse(path.strip()).getroot().iter("vType"):
+                        cache[vt.get("id")] = dict(vt.attrib)
+                except (OSError, ET.ParseError) as exc:
+                    print(f"WARNING: could not read vTypes from {path}: {exc}")
+            self.__dict__["_additional_vtypes_cache"] = cache
+        return cache
+
+    def _type_desired_top(self, type_id: str) -> Optional[float]:
+        """The fastest desired speed (m/s) a vehicle of this vType can draw on top of
+        desiredMaxSpeed: desiredMaxSpeed x the speedFactor distribution's upper clip
+        (normc(mean, dev, lo, hi) -> hi; otherwise mean + 2.5 dev). None when the type has
+        no desiredMaxSpeed (its desire is then the lane limit; see _depart_speed_cap)."""
+        cache = self.__dict__.setdefault("_type_desired_top_cache", {})
+        if type_id in cache:
+            return cache[type_id]
+        attrs = self._additional_vtypes().get(type_id, {})
+        top = None
+        if attrs.get("desiredMaxSpeed") is not None:
+            top = float(attrs["desiredMaxSpeed"]) * self._speed_factor_top(type_id, attrs.get("speedFactor"))
+        cache[type_id] = top
+        return top
+
+    def _speed_factor_top(self, type_id: str, spec: Optional[str]) -> float:
+        """Upper end of a vType's per-vehicle speedFactor draw."""
+        if spec:
+            s = spec.strip()
+            try:
+                if s.startswith("normc(") and s.endswith(")"):
+                    vals = [float(x) for x in s[6:-1].split(",")]
+                    return vals[3] if len(vals) >= 4 else vals[0] + 2.5 * vals[1]
+                if s.startswith("norm(") and s.endswith(")"):
+                    mean, dev = (float(x) for x in s[5:-1].split(",")[:2])
+                    return mean + 2.5 * dev
+                return float(s)
+            except ValueError:
+                pass
+        return (float(self.conn.vehicletype.getSpeedFactor(type_id))
+                + 2.5 * float(self.conn.vehicletype.getSpeedDeviation(type_id)))
+
+    def _depart_speed_cap(self, type_id: str, lane: str) -> float:
+        """Highest departSpeed (m/s) for a vehicle of this class in this lane: the fastest desired
+        speed any driver of the class can have there, min(desiredMaxSpeed, lane limit) x the
+        speedFactor clip, and never above the vType's maxSpeed (SUMO refuses those outright).
+
+        A recorded speed above it is a tracking spike, not a driver of the class: inserted as it
+        is, SUMO raises that vehicle's speedFactor to match and keeps it as a speeder.
+        claude_debug_junk_folder/depart_speed_cap_probe.py"""
+        lane_limit = self._lane_max_speed.get(lane)
+        if lane_limit is None:
+            try:
+                lane_limit = float(self.conn.lane.getMaxSpeed(lane))
+            except Exception:
+                lane_limit = math.inf
+            self._lane_max_speed[lane] = lane_limit
+        top_factor = self._speed_factor_top(type_id, self._additional_vtypes().get(type_id, {}).get("speedFactor"))
+        desired_top = self._type_desired_top(type_id)
+        cap = lane_limit * top_factor if desired_top is None else min(desired_top, lane_limit * top_factor)
+        return min(cap, self._type_max_speed(type_id)) - 0.01
+
     def spawn_vehicle_from_co_sim(self, cosim_data) -> Optional[str]:
         road_id = str(cosim_data["road_id"])
         if road_id not in self.road_edges:
@@ -267,19 +456,42 @@ class I24MotionSumoSimulationCoupledFull(I24MotionSumoSimulationCoupled):
         # cosim s is the rear bumper; SUMO positions the front bumper.
         s_front = float(cosim_data["s"]) + length
         edge, index, front_pos = self.s_to_edge_pos(road_id, s_front, cosim_data["lane_id"])
-        lane = f"{edge}_{index}"
+        # lane = f"{edge}_{index}"
+        lane, place_pos = f"{edge}_{index}", front_pos
+        junction = self._junction_position(road_id, s_front, cosim_data["lane_id"])
+        if junction is not None:
+            # Front bumper inside a junction gap: departs from the end of the edge before
+            # the gap (its route), then moveTo onto the internal lane at the scaled position
+            j_edge, j_index, place_pos, edge, index = junction
+            lane = f"{j_edge}_{j_index}"
+            front_pos = max(self._lane_len(f"{edge}_{index}") - 0.1, 0.1)
+            self._junction_spawn_edge[veh_id] = edge
         hero = self.coupler.hero_state is not None and cosim_data["id"] == self.coupler.hero_state["id"]
         exit_ramp = None if hero else self._draw_exit(cosim_data["id"], s_front, int(cosim_data["lane_id"]))
         route_id = self._route_to(edge, exit_ramp) or self.route_ids[edge]
         if exit_ramp is not None and route_id == self.route_ids[edge]:
             exit_ramp = None  # no route onto the ramp from here
+        type_id = self._type_for(cosim_data)
+        # SUMO refuses a departSpeed above the vType's maxSpeed outright ("Departure speed ...
+        # too high for the vehicle type"), and the vehicle never enters. Clamp just below it;
+        # anything under maxSpeed is accepted (SUMO raises that vehicle's speedFactor to match
+        # when the speed is above its desired speed). claude_debug_junk_folder/depart_speed_cap_probe.py
+        # speed = min(speed, self._type_max_speed(type_id) - 0.01)
+        # Capped to the class instead: no faster than any driver of the class would want to go.
+        speed = min(speed, self._depart_speed_cap(type_id, f"{edge}_{index}"))
         try:
-            self.conn.vehicle.add(veh_id, route_id, typeID=self.vehicle_type, depart="now",
+            # self.conn.vehicle.add(veh_id, route_id, typeID=self.vehicle_type, depart="now",
+            #                       departLane=str(index), departPos=str(front_pos), departSpeed=str(speed))
+            # self.conn.vehicle.add(veh_id, route_id, typeID=self._type_for(cosim_data), depart="now",
+            #                       departLane=str(index), departPos=str(front_pos), departSpeed=str(speed))
+            self.conn.vehicle.add(veh_id, route_id, typeID=type_id, depart="now",
                                   departLane=str(index), departPos=str(front_pos), departSpeed=str(speed))
         except Exception as exc:
             print(f"WARNING: SUMO rejected vehicle.add for {veh_id}: {exc}")
+            self._junction_spawn_edge.pop(veh_id, None)
             return None
-        self._configure_vehicle(veh_id, lane, front_pos, length, width, speed)
+        # self._configure_vehicle(veh_id, lane, front_pos, length, width, speed)
+        self._configure_vehicle(veh_id, lane, place_pos, length, width, speed)
         self._pending_exit[veh_id] = exit_ramp
         return veh_id
 
@@ -291,11 +503,17 @@ class I24MotionSumoSimulationCoupledFull(I24MotionSumoSimulationCoupled):
                 self.conn.vehicle.moveTo(veh_id, lane, front_pos)
             if set_speed:
                 self.conn.vehicle.setSpeed(veh_id, speed)
-            self.conn.vehicle.setMinGap(veh_id, self.coupler.min_spawn_distance)
-            self.conn.vehicle.setMaxSpeed(veh_id, self.coupler.fd.v_f)
-            self.conn.vehicle.setAccel(veh_id, self.max_accel)
-            self.conn.vehicle.setDecel(veh_id, self.max_decel)
-            self.conn.vehicle.setTau(veh_id, 1.0 / (self.coupler.fd.w * self.coupler.fd.rho_j))
+            # Per-class vTypes with their own values (class_vtypes or an additional file's
+            # "cls<k>"): keep them. Otherwise the FD-derived per-vehicle values, as always.
+            # (and a coupling mode without FD per-vehicle values -- METANET -- keeps the vType's)
+            cpl = getattr(self.coupler, "coupling", None)
+            # if getattr(self.coupler, "class_vtypes", None) is None:
+            if getattr(self.coupler, "class_vtypes", None) is None and (cpl is None or cpl.fd_vehicle_overrides()):
+                self.conn.vehicle.setMinGap(veh_id, self.coupler.min_spawn_distance)
+                self.conn.vehicle.setMaxSpeed(veh_id, self.coupler.fd.v_f)
+                self.conn.vehicle.setAccel(veh_id, self.max_accel)
+                self.conn.vehicle.setDecel(veh_id, self.max_decel)
+                self.conn.vehicle.setTau(veh_id, 1.0 / (self.coupler.fd.w * self.coupler.fd.rho_j))
         except Exception as exc:
             print(f"WARNING: could not place {veh_id} at {lane}@{front_pos:.2f}: {exc}")
         self._vehicle_geometry[veh_id] = (length, width)
@@ -310,6 +528,11 @@ class I24MotionSumoSimulationCoupledFull(I24MotionSumoSimulationCoupled):
     def _tracking_record(self, cosim_data, veh_id, spawn_side):
         record = super()._tracking_record(cosim_data, veh_id, spawn_side)
         record["exit_ramp"] = self._pending_exit.pop(veh_id, None)
+        # inserted on a junction-internal lane: the readback (_internal_s) interpolates
+        # across the gap after the edge it would have come from
+        junction_edge = self._junction_spawn_edge.pop(veh_id, None)
+        if junction_edge is not None:
+            record["last_edge"] = junction_edge
         return record
 
     # ---------------- merge ports: staged on-ramp vehicles ---------------- #
@@ -349,7 +572,12 @@ class I24MotionSumoSimulationCoupledFull(I24MotionSumoSimulationCoupled):
         junction, if the ramp lane has room there. True if inserted."""
         edges = self.road_edges[ramp_id]
         length_road = edges[-1][2]
-        veh_len = self.coupler.average_spawn_length
+        # veh_len = self.coupler.average_spawn_length
+        veh_len, veh_width, veh_class = self.coupler.average_spawn_length, self.coupler.estimated_vehicle_width, "ramp"
+        if getattr(self.coupler, "class_sampler", None) is not None:
+            # the ramp's own class mix; a drawn vehicle that does not fit waits for the next try
+            veh_class, veh_len, veh_width = self.coupler.draw_vehicle(ramp_id, -1, key=("ramp", ramp_id))
+            self.coupler._pending_spawn[("ramp", ramp_id)] = (veh_class, veh_len, veh_width)
         s_front = max(veh_len + 0.5, length_road - self.merge_spawn_back_m)
         edge, index, front_pos = self.s_to_edge_pos(ramp_id, s_front, -1)
         lane = f"{edge}_{index}"
@@ -378,17 +606,23 @@ class I24MotionSumoSimulationCoupledFull(I24MotionSumoSimulationCoupled):
         # speed (the macro ramp's) is refused whenever the lane ahead is slower,
         # and SUMO then leaves the vehicle waiting in its insertion queue.
         try:
-            self.conn.vehicle.add(veh_id, route_id, typeID=self.vehicle_type, depart="now",
+            # self.conn.vehicle.add(veh_id, route_id, typeID=self.vehicle_type, depart="now",
+            #                       departLane=str(index), departPos=str(front_pos), departSpeed="max")
+            self.conn.vehicle.add(veh_id, route_id, typeID=self._type_for({"class": veh_class}), depart="now",
                                   departLane=str(index), departPos=str(front_pos), departSpeed="max")
         except Exception as exc:
             self._staged_fail(f"vehicle.add refused: {exc}")
             return False
+        self.coupler._pending_spawn.pop(("ramp", ramp_id), None)
         speed = max(0.0, min(float(speed), self.coupler.fd.v_f))
-        self._configure_vehicle(veh_id, lane, front_pos, veh_len, self.coupler.estimated_vehicle_width, speed,
-                                move=False, set_speed=False)
+        # self._configure_vehicle(veh_id, lane, front_pos, veh_len, self.coupler.estimated_vehicle_width, speed,
+        #                         move=False, set_speed=False)
+        self._configure_vehicle(veh_id, lane, front_pos, veh_len, veh_width, speed, move=False, set_speed=False)
         self.staged_spawned += 1
-        cosim_data = {"id": cosim_id, "class": "ramp", "length": veh_len,
-                      "width": self.coupler.estimated_vehicle_width, "time": self.current_timestamp,
+        # cosim_data = {"id": cosim_id, "class": "ramp", "length": veh_len,
+        #               "width": self.coupler.estimated_vehicle_width, "time": self.current_timestamp,
+        cosim_data = {"id": cosim_id, "class": veh_class, "length": veh_len,
+                      "width": veh_width, "time": self.current_timestamp,
                       "s": s_front - veh_len, "t": 0.0, "velocity": speed, "lane_id": -4,
                       "road_id": self.coupler.hero_road}
         record = super()._tracking_record(cosim_data, veh_id, "front")
@@ -465,6 +699,20 @@ class I24MotionSumoSimulationCoupledFull(I24MotionSumoSimulationCoupled):
             length = self._lane_len(f"{edge_id}_{int(lane_index)}")
         except Exception:
             return None
+        # return s_end + (min(max(lane_position, 0.0), length) / max(length, 1e-9)) * max(s_next - s_end, 0.0)
+        # Along the whole internal-lane chain of the gap (a junction can hold several
+        # internal lanes in a row), the inverse of _junction_position's placement.
+        lane = f"{edge_id}_{int(lane_index)}"
+        if lane not in self._junction_lane_info:
+            lid = int(record.get("last_lane_id", -1))
+            n0, n1 = edges[k][3], edges[k + 1][3]
+            self._junction_chain(f"{last}_{min(max(n0 + lid, 0), n0 - 1)}", edges[k + 1][0],
+                                 min(max(n1 + lid, 0), n1 - 1))
+        info = self._junction_lane_info.get(lane)
+        if info is not None and info[0] == last and info[2] > 0.0:
+            _, before, total = info
+            frac = (before + min(max(lane_position, 0.0), length)) / total
+            return s_end + min(max(frac, 0.0), 1.0) * max(s_next - s_end, 0.0)
         return s_end + (min(max(lane_position, 0.0), length) / max(length, 1e-9)) * max(s_next - s_end, 0.0)
 
     def _refresh_record(self, record) -> bool:
@@ -613,7 +861,39 @@ class I24SumoCouplerFull(I24SumoCoupler):
     Pass every lane of the hero road in ``lanes`` (e.g. [-1, -2, -3, -4, -5])
     so auxiliary-lane vehicles stay coupled."""
 
-    def __init__(self, *args, network_meta_path: str, net_file: str, **kwargs):
+    # def __init__(self, *args, network_meta_path: str, net_file: str, **kwargs):
+    # def __init__(self, *args, network_meta_path: str, net_file: str, vehicle_classes: Optional[dict] = None,
+    #              class_vtypes: Optional[Dict[int, dict]] = None, class_seed: Optional[int] = None, **kwargs):
+    def __init__(self, *args, network_meta_path: str, net_file: str, vehicle_classes: Optional[dict] = None,
+                 class_vtypes: Optional[Dict[int, dict]] = None, class_seed: Optional[int] = None,
+                 coupling=None, **kwargs):
+        """``vehicle_classes``: a day's tables from vehicle_classes.load_tables(day). When
+        given, vehicles carry their I-24 MOTION class: seeded ones keep the data's class,
+        length and width; spawned ones draw a class from the day's mix for their road,
+        lane and time and a length/width from that class, and are inserted as SUMO vType
+        "cls<k>". ``class_vtypes``: per class, SUMO vType attributes (IDM/LC2013) for
+        those types; without it every class copies the run's vehicle type and keeps the
+        FD-derived per-vehicle values, so only geometry and class mix change.
+        ``class_seed``: seed of the class/geometry draws. All default to off: the
+        coupler behaves exactly as before.
+        ``coupling``: None (as before: spawn gap, transition region, merge supply, lane
+        speed limits and per-vehicle values from the triangular FD), "lwr", "metanet" or a
+        coupling_modes.CouplingMode. "metanet" takes its per-class gaps from class_vtypes'
+        minGap where given; pass a CouplingMode (coupling_modes.make_coupling) to set them
+        from calibrated class parameters. The bridge checks it against its macro model."""
+        # set before the base constructor, which already seeds vehicles (generate_vehicle_state_from_row)
+        if isinstance(coupling, str):
+            from coupling_modes import make_coupling
+            gaps = {int(k): {"s0_m": float(v["minGap"])} for k, v in (class_vtypes or {}).items() if "minGap" in v}
+            coupling = make_coupling(coupling, fd=kwargs.get("fd"), class_params=gaps or None)
+        self.coupling = coupling
+        self.class_vtypes = class_vtypes
+        self.class_sampler = None
+        if vehicle_classes is not None:
+            from vehicle_classes import ClassSampler
+            self.class_sampler = ClassSampler(vehicle_classes, rng=np.random.default_rng(class_seed))
+        # (lane, side) -> (class, length, width) of a drawn vehicle that did not fit yet
+        self._pending_spawn: Dict[tuple, tuple] = {}
         super().__init__(*args, net_file=net_file, **kwargs)
         old = self.sumo_sim
         self.sumo_sim = I24MotionSumoSimulationCoupledFull(
@@ -634,6 +914,97 @@ class I24SumoCouplerFull(I24SumoCoupler):
             verbose=old.verbose,
             network_meta_path=network_meta_path,
         )
+
+    # ---------------- vehicle classes (off unless vehicle_classes is given) ---------------- #
+    def draw_vehicle(self, road, lane, key: Optional[tuple] = None) -> Tuple[int, float, float]:
+        """(class, length, width) of the next vehicle entering ``road``/``lane`` now: the
+        one pending under ``key`` if a drawn vehicle did not fit, else a fresh draw."""
+        if key is not None and key in self._pending_spawn:
+            return self._pending_spawn[key]
+        cls = self.class_sampler.draw_class(road, lane, self.current_timestamp)
+        length, width = self.class_sampler.draw_geometry(cls)
+        return cls, length, width
+
+    def generate_vehicle_state_from_row(self, row, lane, current_timestamp=None):
+        """With vehicle classes: the data's class, length and width (no CARLA blueprint)."""
+        if self.class_sampler is None:
+            return super().generate_vehicle_state_from_row(row, lane, current_timestamp)
+        if current_timestamp is None:
+            current_timestamp = self.current_timestamp
+        estimated_velocity = self.estimate_vehicle_velocity_from_real(int(row["id"]), lane, float(row["time"]))
+        estimated_velocity = max(min(estimated_velocity, self.fd.v_f), 0.0)
+        estimated_s = float(row["s"]) + ((current_timestamp - float(row["time"])) * estimated_velocity)
+        return {
+            "id": self.generate_next_vehicle_id(),
+            "class": int(row["class"]),
+            "length": float(row["length"]),
+            "width": float(row["width"]),
+            "time": current_timestamp,
+            "s": estimated_s,
+            "t": float(row["t"]),
+            "velocity": estimated_velocity,
+            "lane_id": int(lane),
+            "road_id": self.hero_road,
+        }
+
+    def _create_vehicle_spawns_in_s_range(self, new_visible_states, lane, vehicle_count, s_min, s_max,
+                                          behind_or_in_front, toprint=False):
+        """With vehicle classes: vehicles placed one after another with their own lengths.
+
+        As the base, each vehicle gets a slot of the macro spacing (the range over the
+        count, at most transition_region_size) but never less than its length plus
+        min_spawn_distance; a rear spawn fills [s_min, s_max] backwards from s_max (the
+        rearmost vehicle), a front spawn forwards from s_min, the gap on the side facing
+        the existing vehicles. A drawn vehicle that does not fit stays pending for this
+        lane and face and is placed first next time -- a semi is never swapped for a car,
+        which would bias the class mix towards short vehicles. Returns the number placed."""
+        if self.class_sampler is None:
+            return super()._create_vehicle_spawns_in_s_range(new_visible_states, lane, vehicle_count, s_min, s_max,
+                                                             behind_or_in_front, toprint)
+        if vehicle_count <= 0 or s_max <= s_min:
+            return new_visible_states, 0
+        side = "behind" if behind_or_in_front == "behind" else "front"
+        key = (int(lane), side)
+        # spacing = min((s_max - s_min) / vehicle_count, self.transition_region_size)
+        spacing = min((s_max - s_min) / vehicle_count, self.transition_region(lane, "behind" if side == "behind" else "ahead"))
+        gap = self.min_spawn_distance
+        velocity = (self.get_behind_lane_velocity_micro(lane, 0.0) if side == "behind"
+                    else self.get_ahead_lane_velocity_micro(lane, 0.0))
+        cursor = s_max if side == "behind" else s_min
+        placed = 0
+        while placed < vehicle_count:
+            cls, length, width = self.draw_vehicle(self.hero_road, lane, key)
+            # per-class spawn gap under a coupling mode (METANET: the class's s0); else as before
+            gap = self.spawn_gap_for(cls) if self.coupling is not None else self.min_spawn_distance
+            slot = max(spacing, length + gap)
+            if side == "behind":
+                rear = cursor - slot
+                if rear < s_min:
+                    self._pending_spawn[key] = (cls, length, width)
+                    break
+                cursor = rear
+            else:
+                rear = cursor + gap
+                if cursor + slot > s_max:
+                    self._pending_spawn[key] = (cls, length, width)
+                    break
+                cursor += slot
+            self._pending_spawn.pop(key, None)
+            data = {
+                "id": self.generate_next_vehicle_id(),
+                "class": int(cls),
+                "length": float(length),
+                "width": float(width),
+                "time": self.current_timestamp,
+                "s": float(rear),
+                "t": (lane * self.estimated_vehicle_width) + (self.estimated_vehicle_width / 2),
+                "velocity": velocity,
+                "lane_id": lane,
+                "road_id": self.hero_road,
+            }
+            new_visible_states[lane][data["id"]] = data
+            placed += 1
+        return new_visible_states, placed
 
     # ---------------- bridge capabilities ---------------- #
     def _full_bridge(self) -> bool:
@@ -678,14 +1049,16 @@ class I24SumoCouplerFull(I24SumoCoupler):
                 rear_vehicle = self.get_lowest_behind_visible_vehicle(lane)
                 room = (visible_window[3] - visible_window[2]) if rear_vehicle is None \
                     else rear_vehicle["s"] - visible_window[2]
-                room = min(room, self.transition_region_size)
+                # room = min(room, self.transition_region_size)
+                room = min(room, self.transition_region(lane, "behind"))
                 if room > self.spawn_threshold:
                     self.visible_state = self._spawn_vehicles_in_rear(self.visible_state, lane, room)
             if not seg.pin_end:
                 front_vehicle = self.get_highest_ahead_visible_vehicle(lane)
                 room = (visible_window[3] - visible_window[2]) if front_vehicle is None \
                     else visible_window[3] - front_vehicle["s"] - front_vehicle["length"]
-                room = min(room, self.transition_region_size)
+                # room = min(room, self.transition_region_size)
+                room = min(room, self.transition_region(lane, "ahead"))
                 if room > self.spawn_threshold:
                     self.visible_state = self._spawn_vehicles_in_front(self.visible_state, lane, room)
         self.inject_vehicles_from_ports()
@@ -711,12 +1084,18 @@ class I24SumoCouplerFull(I24SumoCoupler):
         if not cells:
             return self.fd.v_f
         c = cells[0]
+        if isinstance(self.bridge.sim.macro_model, METANETModel) and c.velocity is not None:
+            # METANET coupling: the ramp cell's own speed state.
+            return float(c.velocity)
         L = c.macro_length if c.macro_length is not None else c.length
         return float(c.fd.velocity_from_density(c.mass / L)) if L > 1e-12 else self.fd.v_f
 
     def merge_port_supply(self, port_id: str) -> Optional[float]:
         """Flow (veh/s) the macro ramp may hand a merge port: FD supply at the
-        density on the tail of the SUMO on-ramp, per lane times lanes."""
+        density on the tail of the SUMO on-ramp, per lane times lanes. With a coupling mode,
+        the mode's (LWR: this; METANET: None, uncapped -- SUMO's room check at insertion)."""
+        if self.coupling is not None:
+            return self.coupling.merge_port_supply(self, port_id)
         if not (self.initialized and self.sumo_sim.started):
             return None
         rho = self.sumo_sim.ramp_tail_density(port_id)

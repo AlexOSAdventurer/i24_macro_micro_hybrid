@@ -65,9 +65,9 @@ from sim_calibration_metanet_full import BOUNDS, CONFIG_DIR, MAINLINE_ROADS, RHO
 import metanet_segments_full as msf  # noqa: E402  (grid defaults)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RAMP_BOUNDS = dict(BOUNDS, v_free_kmh=(30.0, 120.0))
+RAMP_BOUNDS = dict(BOUNDS)
 # Widened from (0, 1): on a 5-minute WB window delta went straight to 1.
-MERGE_DELTA_BOUNDS = (0.0, 3.0)
+MERGE_DELTA_BOUNDS = (0.000001, 4.0)
 COUNT_WINDOW_S = 60.0
 # Same regularisers as simulation.METANETModel, in this script's units.
 FLOW_EPS = 1e-3          # veh/h
