@@ -81,6 +81,11 @@ Stages, in order (``--stages``):
    checkpoints/road<R>/best.json, the format the demos' result_files and --metanet-road2 take)
    and ``metanet_lanes_road<R>_meta.json`` (command, recipe, parameter bounds, run time). A road
    with a result or a started run is skipped; ``--recalibrate`` deletes its run and starts over.
+   After the fit the result is evaluated (sim_evaluation_metanet_lanes_full.py, free run over the
+   calibration window) on its own day and on every other ``*_dc`` day next to its config:
+   ``metanet_lanes_road<R>_eval.json`` + ``metanet_lanes/road<R>_eval.log``, the per-day free-running
+   eq. 5 also in the sidecar. A skipped road with a result but no evaluation is evaluated.
+   metanet_calibration.sh launches this stage for several days at once.
 
 How trajectory samples are mapped onto the network
 ---------------------------------------------------
@@ -143,6 +148,7 @@ Usage::
     # the day's per-lane METANET calibration (stage 11, ~8 h per road) -> simulation_dataset_full/2026/
     # 2026-12-02_dc/metanet_lanes_road2.json; one process per day runs the days in parallel
     python simulation_dataset_full.py build --configs config_full/2026/2026-12-02_dc.json --stages metanet_lanes
+    # or, every live _dc day at once (one background build per day): ./metanet_calibration.sh
 """
 from __future__ import annotations
 
@@ -200,6 +206,13 @@ METANET_LANES_FLAGS = ["--offset", "3300", "--hours", "2.5", "--origin-queue", "
 METANET_LANES_DIR = "metanet_lanes"                          # the calibrator's run folder inside the dataset
 METANET_LANES_RESULT = "metanet_lanes_road{road}.json"       # the final parameters (checkpoints/road<R>/best.json)
 METANET_LANES_SIDECAR = "metanet_lanes_road{road}_meta.json"  # how they were made
+# After each fit the stage runs the evaluator on the result (free run over the calibration window, as calibrated:
+# origin queues and ramp demand from the result) for the day itself and every other density-corrected day next
+# to its config (held-out); ~3 s per day. Its full report is metanet_lanes_road<R>_eval.json, its log
+# metanet_lanes/road<R>_eval.log, and the sidecar gets the per-day free-running eq. 5. A road with a result but
+# no evaluation (e.g. one fitted before the evaluation was added) is evaluated when the stage runs again.
+METANET_LANES_EVALUATOR = os.path.join(HERE, "sim_evaluation_metanet_lanes_full.py")
+METANET_LANES_EVAL = "metanet_lanes_road{road}_eval.json"
 DERIVED_SUFFIX = "_dc"
 # exit_probability --exit-method mainline: above this share of clipped (negative) 1-min balances the gore's
 # ASM is not trusted and the ramp keeps the ids ratio
@@ -1461,6 +1474,9 @@ class I24SimulationDataFull:
             if not recalibrate and (os.path.exists(result) or os.path.exists(started)):
                 print(f"metanet_lanes: {day} road {road} skipped ({result if os.path.exists(result) else started} "
                       f"exists; --recalibrate to run it again)", flush=True)
+                if os.path.exists(result) and not os.path.exists(
+                        os.path.join(self.simulation_path, METANET_LANES_EVAL.format(road=road))):
+                    self.evaluate_metanet_lanes(day, road)
                 continue
             if recalibrate and os.path.exists(started):
                 shutil.rmtree(started)          # else the calibrator's best.json would carry the old run's best
@@ -1491,6 +1507,48 @@ class I24SimulationDataFull:
             with open(os.path.join(self.simulation_path, METANET_LANES_SIDECAR.format(road=road)), "w") as h:
                 json.dump(meta, h, indent=2)
             print(f"metanet_lanes: wrote {result} ({meta['seconds'] / 3600:.1f} h)", flush=True)
+            self.evaluate_metanet_lanes(day, road)
+
+    def evaluate_metanet_lanes(self, day: str, road) -> None:
+        """Stage 11's evaluation of metanet_lanes_road<R>.json (sim_evaluation_metanet_lanes_full.py): free run
+        over the calibration window on ``day`` and on every other density-corrected day whose config sits next
+        to this one (held-out). Writes metanet_lanes_road<R>_eval.json (the evaluator's full report) and
+        metanet_lanes/road<R>_eval.log, and adds the per-day free-running eq. 5 to the sidecar. A failure is
+        reported, not raised: the calibration itself is already stored."""
+        result = os.path.join(self.simulation_path, METANET_LANES_RESULT.format(road=road))
+        out = os.path.join(self.simulation_path, METANET_LANES_EVAL.format(road=road))
+        cfg_dir = os.path.dirname(os.path.abspath(self.config_path))
+        others = sorted(os.path.splitext(f)[0] for f in os.listdir(cfg_dir) if f.endswith(DERIVED_SUFFIX + ".json"))
+        days = [day] + [d for d in others if d != day]
+        flags = METANET_LANES_FLAGS                       # the calibration window
+        window = ["--offset", flags[flags.index("--offset") + 1], "--hours", flags[flags.index("--hours") + 1]]
+        cmd = [sys.executable, "-u", METANET_LANES_EVALUATOR, "--results", result, "--days", *days, *window,
+               "--threads", "1", "--output", out]
+        run_dir = os.path.join(self.simulation_path, METANET_LANES_DIR)
+        os.makedirs(run_dir, exist_ok=True)
+        log = os.path.join(run_dir, f"road{road}_eval.log")
+        print(f"metanet_lanes: evaluating {day} road {road} on {', '.join(days)} -> {log}", flush=True)
+        with open(log, "w") as h:
+            h.write(" ".join(cmd) + "\n\n")
+            h.flush()
+            rc = subprocess.call(cmd, cwd=HERE, stdout=h, stderr=subprocess.STDOUT)
+        if rc != 0 or not os.path.exists(out):
+            print(f"metanet_lanes: evaluation of {day} road {road} failed (exit {rc}); see {log}", flush=True)
+            return
+        with open(out) as h:
+            report = json.load(h)[0]["days"]
+        eq5 = {d: report[d]["free_running_eq5"] for d in days}
+        sidecar = os.path.join(self.simulation_path, METANET_LANES_SIDECAR.format(road=road))
+        if os.path.exists(sidecar):
+            with open(sidecar) as h:
+                meta = json.load(h)
+            meta["evaluation"] = {"file": os.path.basename(out), "command": [os.path.relpath(c, HERE)
+                                  if os.path.isabs(c) else c for c in cmd[1:]],
+                                  "free_running_eq5": eq5, "calibrated_day": day}
+            with open(sidecar, "w") as h:
+                json.dump(meta, h, indent=2)
+        print(f"metanet_lanes: wrote {out}; free-running eq5 "
+              + ", ".join(f"{d} {v:.4f}" + (" (calibrated)" if d == day else "") for d, v in eq5.items()), flush=True)
 
     # def build(self, stages: List[str], workers: int = 2, limit_records: Optional[int] = None,
     #           redownload: bool = False):
